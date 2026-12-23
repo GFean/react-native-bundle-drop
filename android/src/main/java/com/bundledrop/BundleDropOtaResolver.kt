@@ -17,7 +17,9 @@ object BundleDropOtaResolver {
     val storedVersion: String? = null,
   )
 
-  fun readCurrentPointer(bundleDropRoot: File): String? {
+  fun readCurrentPointer(bundleDropRoot: File): String? = readCurrentVerified(bundleDropRoot)?.path
+
+  internal fun readCurrentVerified(bundleDropRoot: File): VerifiedBundle? {
     return try {
       val jsonFile = File(bundleDropRoot, "current.json")
       if (!jsonFile.exists()) return null
@@ -37,17 +39,27 @@ object BundleDropOtaResolver {
         return null
       }
       if (!verifyBundleDir(bundleDir, manifest, hash)) return null
-      expectedBundle.absolutePath
+      VerifiedBundle(hash, expectedBundle.absolutePath, manifest)
     } catch (_: Exception) {
       null
     }
   }
 
+  internal data class VerifiedBundle(
+    val hash: String,
+    val path: String,
+    val manifest: JSONObject,
+  ) {
+    val runtimeVersion: String? get() = manifest.optString("runtimeVersion").takeIf(String::isNotEmpty)
+  }
+
   /** Verify an installed bundle independently of the active pointer. */
-  internal fun readBundleForHash(bundleDropRoot: File, hash: String): String? {
+  internal fun readBundleForHash(bundleDropRoot: File, hash: String): String? =
+    verifyBundle(File(File(bundleDropRoot, "bundles"), hash), hash)?.path
+
+  internal fun verifyBundle(bundleDir: File, hash: String): VerifiedBundle? {
     if (!bundleHashPattern.matches(hash)) return null
     return try {
-      val bundleDir = File(File(bundleDropRoot, "bundles"), hash)
       val bundleFile = File(bundleDir, "main.jsbundle")
       val manifestFile = File(bundleDir, "bundle-manifest.json")
       if (!bundleFile.exists() || !manifestFile.exists()) return null
@@ -59,22 +71,14 @@ object BundleDropOtaResolver {
       ) {
         return null
       }
-      bundleFile.absolutePath
+      VerifiedBundle(hash, bundleFile.absolutePath, manifest)
     } catch (_: Exception) {
       null
     }
   }
 
-  internal fun readBundleRuntimeVersion(bundleDropRoot: File, hash: String): String? {
-    readBundleForHash(bundleDropRoot, hash) ?: return null
-    return try {
-      JSONObject(File(File(File(bundleDropRoot, "bundles"), hash), "bundle-manifest.json").readText())
-        .optString("runtimeVersion", "")
-        .takeIf(String::isNotEmpty)
-    } catch (_: Exception) {
-      null
-    }
-  }
+  internal fun readBundleRuntimeVersion(bundleDropRoot: File, hash: String): String? =
+    verifyBundle(File(File(bundleDropRoot, "bundles"), hash), hash)?.runtimeVersion
 
   private fun verifyBundleDir(bundleDir: File, manifest: JSONObject, expectedHash: String): Boolean {
     val files = manifest.optJSONArray("files") ?: return false

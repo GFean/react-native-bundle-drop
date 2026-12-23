@@ -697,7 +697,8 @@ describe('CLI/scripts/init-config', () => {
 
     expect(fs.readFileSync(path.join(tempDir, 'bundle.drop.config.js'), 'utf8')).toBe(`module.exports = {
   serverUrl: "https://api.example.com",
-  defaultChannel: 'develop',
+  channel: 'develop',
+  startup: { waitMs: 0 },
   runtimeVersion: {
     ios: '1.0.0',
     android: '1.0.0',

@@ -1,4 +1,5 @@
-import { defaultChannel } from '../context';
+import { config, defaultChannel } from '../context';
+import { inspectProjectStartupOptions, normalizeProjectChannel } from '../projectStartupOptions';
 import type { UpdatePolicy } from '../types';
 import type { RuntimeDeliveryDiagnosticEvent } from '../runtime-delivery/diagnostics';
 
@@ -12,10 +13,10 @@ export const BUNDLE_DROP_DISABLED_MESSAGE =
  */
 export type BundleDropInitOptions = {
   /** Customer app environment shown in analytics, for example `production`, `staging`, or `development`. */
-  environment: string;
+  environment?: string;
   /** Defaults to `true`. Set to `false` to keep BundleDrop configured but fully no-op for the current app process. */
   enabled?: boolean;
-  /** Initial OTA channel for this app process. Defaults to the static `defaultChannel` from `bundle.drop.config.js`. */
+  /** Initial OTA channel for this app process. Defaults to the saved startup channel or the app config. */
   channelName?: string;
   /** Startup behavior after local state hydration. Defaults to `manual`. */
   policy?: UpdatePolicy;
@@ -97,20 +98,18 @@ function buildRuntimeConfigKey(config: BundleDropRuntimeConfig): string {
 export function resolveBundleDropRuntimeConfig(
   options: BundleDropInitOptions,
 ): BundleDropRuntimeConfig {
-  const environment = normalizeRequiredString(options.environment, 'environment');
-  const channelName =
-    typeof options.channelName === 'string' && options.channelName.trim()
-      ? options.channelName.trim()
-      : defaultChannel;
+  const startup = inspectProjectStartupOptions(config);
+  const environment = normalizeRequiredString(options.environment ?? startup.environment, 'environment');
+  const channelName = normalizeProjectChannel(options.channelName) ?? defaultChannel;
 
   return {
     environment,
-    enabled: options.enabled !== false,
+    enabled: options.enabled ?? startup.enabled,
     channelName,
-    policy: options.policy || 'manual',
+    policy: options.policy ?? startup.policy,
     onStatusUpdate: options.onStatusUpdate,
     onRuntimeDeliveryDiagnostic: options.onRuntimeDeliveryDiagnostic,
-    checkOnly: !!options.checkOnly,
+    checkOnly: options.checkOnly ?? startup.checkOnly,
   };
 }
 
@@ -203,11 +202,4 @@ export function setBundleDropChannel(channelName: string): BundleDropRuntimeConf
     ...runtimeConfig,
     channelName: runtimeChannelName,
   };
-}
-
-export function resetBundleDropRuntimeForTests(): void {
-  initConfig = null;
-  runtimeConfigKey = null;
-  runtimeChannelName = null;
-  warnedMessages.clear();
 }

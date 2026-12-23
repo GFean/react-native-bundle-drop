@@ -247,9 +247,13 @@ export function hasDynamicExpoConfig(projectRoot: string): boolean {
   ]));
 }
 
-const assertSetupPathAllowed = (file: string) => {
+const assertSetupPathAllowed = (file: string, allowBareAndroidLauncher: boolean) => {
+  const isBareAndroidLauncher = allowBareAndroidLauncher && (
+    file === 'android/app/src/main/AndroidManifest.xml' ||
+    /^android\/app\/src\/main\/java\/(?:[A-Za-z_$][\w$]*\/)+BundleDropStartupActivity\.java$/.test(file)
+  );
   const allowed =
-    file === 'package.json' ||
+    isBareAndroidLauncher || file === 'package.json' ||
     file === '.fingerprintignore' ||
     file === '.gitignore' ||
     file === RUNTIME_DELIVERY_BOOTSTRAP_PATH ||
@@ -280,6 +284,7 @@ export function restoreExpoConfiguration(result: ExpoSetupApplyResult) {
 export function applyExpoConfigurationChanges(params: {
   projectRoot: string;
   changes: ExpoSetupFileChange[];
+  allowBareAndroidLauncher?: boolean;
 }): ExpoSetupApplyResult {
   const result: ExpoSetupApplyResult = {
     projectRoot: params.projectRoot,
@@ -302,7 +307,7 @@ export function applyExpoConfigurationChanges(params: {
       result.buildReceiptInvalidated = true;
     }
     for (const change of params.changes) {
-      assertSetupPathAllowed(change.file);
+      assertSetupPathAllowed(change.file, params.allowBareAndroidLauncher === true);
       const target = inspectProjectFile(params.projectRoot, change.file);
       if (target.exists !== (change.original !== null)) {
         throw new Error(`File existence changed since Expo setup preview: ${change.file}`);

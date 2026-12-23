@@ -45,6 +45,14 @@ internal class BundleDropStartupRecoveryController(
     val attemptId: String? = null,
   )
 
+  data class StartupProof(
+    val pointerHash: String?,
+    val active: BundleDropOtaResolver.VerifiedBundle?,
+    val bundles: Map<String, BundleDropOtaResolver.VerifiedBundle>,
+  )
+
+  private data class StartupPreview(val currentHash: String?, val previousHash: String?, val ledger: Ledger?)
+
   private data class RecoveryPolicy(
     val maxCrashCount: Int,
     val healthCheckMode: String,
@@ -95,7 +103,96 @@ internal class BundleDropStartupRecoveryController(
     maxCrashCount: Int,
     healthCheckMode: String,
     healthyAfterSec: Double,
+  ): ActivationResult {
+    requireHash(hash)
+    val bundle = BundleDropOtaResolver.verifyBundle(File(File(bundleDropRoot, "bundles"), hash), hash)
+      ?: throw IllegalArgumentException("Candidate bundle is missing or failed native verification")
+    return activateVerifiedCandidate(bundle, maxCrashCount, healthCheckMode, healthyAfterSec)
+  }
+
+  fun verifyStartupBundles(): StartupProof {
+    val snapshot = synchronized(STORAGE_LOCK) {
+      StartupPreview(
+        readPointerHash(CURRENT_POINTER),
+        readPointerHash(PREVIOUS_POINTER),
+        runCatching { readLedgerForProof() }.getOrNull(),
+      )
+    }
+    val pointer = snapshot.currentHash
+    val ledger = snapshot.ledger
+    val proofs = verifyHashes(listOfNotNull(pointer, ledger?.stableHash, ledger?.previousStableHash))
+    val active = ledger?.let { previewStartupBundle(it, snapshot, proofs) }
+    return StartupProof(pointer, active, proofs)
+  }
+
+  fun verifyKnownGoodBundles(
+    verifiedCurrent: BundleDropOtaResolver.VerifiedBundle? = null,
+  ): Map<String, BundleDropOtaResolver.VerifiedBundle> {
+    val candidates = synchronized(STORAGE_LOCK) {
+      val ledger = readLedgerForProof()
+      listOfNotNull(ledger.stableHash, ledger.previousStableHash)
+    }
+    return verifyHashes(candidates, verifiedCurrent)
+  }
+
+  private fun verifyHashes(
+    candidates: List<String>,
+    verifiedCurrent: BundleDropOtaResolver.VerifiedBundle? = null,
+  ): Map<String, BundleDropOtaResolver.VerifiedBundle> {
+    return candidates.distinct().mapNotNull { hash ->
+      val verified = verifiedCurrent?.takeIf { it.hash == hash }
+        ?: bundleProof(hash, null)
+      verified?.let { hash to it }
+    }.toMap()
+  }
+
+  private fun previewStartupBundle(
+    ledger: Ledger,
+    pointers: StartupPreview,
+    verified: Map<String, BundleDropOtaResolver.VerifiedBundle>,
+  ): BundleDropOtaResolver.VerifiedBundle? {
+    if (ledger.phase == PHASE_ROLLBACK_REQUIRED) {
+      return (ledger.rollbackFailedHash ?: ledger.candidateHash)
+        ?.let { recoveryTargetHash(ledger, it, verified, pointers.currentHash, pointers.previousHash) }?.let(verified::get)
+    }
+    val current = pointers.currentHash?.let(verified::get) ?: return null
+    val hash = current.hash
+    if (ledger.phase == PHASE_ARMED && hash != ledger.candidateHash) {
+      return current.takeIf { isKnownGoodHash(ledger, hash, verified) }
+    }
+    if (current.runtimeVersion != expectedRuntimeVersion) return null
+    if (hash in ledger.revokedHashes || hash in ledger.quarantinedHashes) {
+      return recoveryTargetHash(ledger, hash, verified, pointers.currentHash, pointers.previousHash)?.let(verified::get)
+    }
+    if (isStableSelection(ledger, hash)) return current
+    val policy = candidatePolicy(ledger, hash) ?: return null
+    val attempt = ledger.activeAttempt
+    if (policy.maxCrashCount > 0 && attempt?.hash == hash && attempt.processToken != processToken &&
+      attempt.unacknowledgedLaunchCount + 1 >= policy.maxCrashCount
+    ) return recoveryTargetHash(ledger, hash, verified, pointers.currentHash, pointers.previousHash)?.let(verified::get)
+    return current
+  }
+
+  private fun isStableSelection(ledger: Ledger, hash: String): Boolean =
+    ledger.stableHash == hash && (ledger.phase == PHASE_STABLE || ledger.phase == PHASE_RECOVERED)
+
+  private fun candidatePolicy(ledger: Ledger, hash: String): RecoveryPolicy? {
+    return ledger.policy?.takeIf {
+      ledger.candidateHash == hash &&
+        ledger.candidateRuntimeVersion == expectedRuntimeVersion &&
+        (ledger.phase == PHASE_ARMED || ledger.phase == PHASE_LAUNCHING)
+    }
+  }
+
+  fun activateVerifiedCandidate(
+    bundle: BundleDropOtaResolver.VerifiedBundle,
+    maxCrashCount: Int,
+    healthCheckMode: String,
+    healthyAfterSec: Double,
+    verifiedFallbacks: Map<String, BundleDropOtaResolver.VerifiedBundle>? = null,
   ): ActivationResult = synchronized(STORAGE_LOCK) {
+    val hash = bundle.hash
+    val bundlePath = bundle.path
     requireHash(hash)
     require(maxCrashCount >= 0) { "maxCrashCount must not be negative" }
     require(healthCheckMode == HEALTH_AUTO || healthCheckMode == HEALTH_MANUAL) {
@@ -105,9 +202,7 @@ internal class BundleDropStartupRecoveryController(
       "healthyAfterSec must be a finite non-negative number"
     }
 
-    val bundlePath = BundleDropOtaResolver.readBundleForHash(bundleDropRoot, hash)
-      ?: throw IllegalArgumentException("Candidate bundle is missing or failed native verification")
-    val candidateRuntimeVersion = BundleDropOtaResolver.readBundleRuntimeVersion(bundleDropRoot, hash)
+    val candidateRuntimeVersion = bundle.runtimeVersion
       ?: throw IllegalArgumentException("Candidate runtime identity is missing")
     require(!expectedRuntimeVersion.isNullOrBlank()) {
       "Embedded runtime identity is missing; OTA startup activation is disabled"
@@ -121,7 +216,7 @@ internal class BundleDropStartupRecoveryController(
     }
     failpoint(FAIL_AFTER_VERIFICATION)
 
-    val currentHash = currentHash()
+    val currentHash = if (verifiedFallbacks == null) currentHash() else readPointerHash(CURRENT_POINTER)
     val requestedPolicy = RecoveryPolicy(maxCrashCount, healthCheckMode, healthyAfterSec)
     if (
       currentHash == hash &&
@@ -150,7 +245,9 @@ internal class BundleDropStartupRecoveryController(
       return@synchronized ActivationResult(hash, bundlePath)
     }
 
-    val previousStableHash = selectKnownGoodHash(ledger, excludedHash = hash)
+    val previousStableHash = selectKnownGoodHash(
+      ledger, excludedHash = hash, verifiedFallbacks = verifiedFallbacks,
+    )
     val previousStableRuntimeVersion = when (previousStableHash) {
       ledger.stableHash -> ledger.stableRuntimeVersion
       ledger.previousStableHash -> ledger.previousStableRuntimeVersion
@@ -186,33 +283,50 @@ internal class BundleDropStartupRecoveryController(
     ActivationResult(hash, bundlePath)
   }
 
-  fun selectForStartup(): StartupSelection = synchronized(STORAGE_LOCK) {
+  fun selectForStartup(
+    verifiedCandidate: BundleDropOtaResolver.VerifiedBundle? = null,
+    recordAttempt: Boolean = true,
+    verifiedBundles: Map<String, BundleDropOtaResolver.VerifiedBundle>? = null,
+  ): StartupSelection = synchronized(STORAGE_LOCK) {
     var ledger = try {
       readLedgerWithLegacyImport()
     } catch (_: IncompatibleLedgerException) {
       return@synchronized resetForBinaryChange()
     } catch (_: CorruptLedgerException) {
-      return@synchronized recoverFromCorruptLedger()
+      return@synchronized recoverFromCorruptLedger(verifiedBundles)
     }
 
     if (ledger.phase == PHASE_ROLLBACK_REQUIRED) {
       return@synchronized completeRecovery(
         ledger,
         recordCrashLoop = ledger.rollbackReason != ROLLBACK_REVOKED,
+        verifiedBundles = verifiedBundles,
       )
     }
 
-    val path = BundleDropOtaResolver.readCurrentPointer(bundleDropRoot)
-    val hash = path?.let(::hashFromBundlePath)
+    val current = if (verifiedBundles == null) {
+      verifiedCandidate?.takeIf { it.hash == readPointerHash(CURRENT_POINTER) }
+        ?: BundleDropOtaResolver.readCurrentVerified(bundleDropRoot)
+    } else {
+      val pointedHash = readPointerHash(CURRENT_POINTER)
+      if (pointedHash != null && pointedHash !in verifiedBundles) {
+        // The pointer changed after verification. This launch cannot claim an
+        // attempt for unverifiable bytes or alter the newer selection.
+        return@synchronized StartupSelection(null)
+      }
+      pointedHash?.let(verifiedBundles::get)
+    }
+    val hash = current?.hash
+    val path = current?.path
     if (ledger.phase == PHASE_ARMED && hash != ledger.candidateHash) {
-      return@synchronized discardUnpublishedArm(ledger, path, hash)
+      return@synchronized discardUnpublishedArm(ledger, path, hash, verifiedBundles)
     }
     if (path == null || hash == null) return@synchronized StartupSelection(null)
 
     if (
       ledger.binaryIdentity != binaryIdentity ||
       expectedRuntimeVersion.isNullOrBlank() ||
-      BundleDropOtaResolver.readBundleRuntimeVersion(bundleDropRoot, hash) != expectedRuntimeVersion
+      current?.runtimeVersion != expectedRuntimeVersion
     ) {
       return@synchronized resetForBinaryChange()
     }
@@ -224,7 +338,7 @@ internal class BundleDropStartupRecoveryController(
         rollbackCrashCount = 0,
         rollbackReason = ROLLBACK_REVOKED,
       ))
-      return@synchronized completeRecovery(ledger, recordCrashLoop = false)
+      return@synchronized completeRecovery(ledger, recordCrashLoop = false, verifiedBundles)
     }
 
     if (hash in ledger.quarantinedHashes) {
@@ -235,23 +349,13 @@ internal class BundleDropStartupRecoveryController(
         rollbackCrashCount = crashCount,
         rollbackReason = ROLLBACK_CRASH_LOOP,
       ))
-      return@synchronized completeRecovery(ledger, recordCrashLoop = true)
+      return@synchronized completeRecovery(ledger, recordCrashLoop = true, verifiedBundles)
     }
 
-    if (
-      ledger.stableHash == hash &&
-      (ledger.phase == PHASE_STABLE || ledger.phase == PHASE_RECOVERED)
-    ) {
-      return@synchronized StartupSelection(path)
-    }
+    if (isStableSelection(ledger, hash)) return@synchronized StartupSelection(path)
 
-    val policy = ledger.policy
-    if (
-      ledger.candidateHash != hash ||
-      ledger.candidateRuntimeVersion != expectedRuntimeVersion ||
-      policy == null ||
-      (ledger.phase != PHASE_ARMED && ledger.phase != PHASE_LAUNCHING)
-    ) {
+    val policy = candidatePolicy(ledger, hash)
+    if (policy == null) {
       deletePointer(CURRENT_POINTER)
       return@synchronized StartupSelection(null)
     }
@@ -281,8 +385,12 @@ internal class BundleDropStartupRecoveryController(
         quarantinedHashes = ledger.quarantinedHashes + hash,
       ))
       failpoint(FAIL_AFTER_ROLLBACK_REQUIRED)
-      return@synchronized completeRecovery(ledger, recordCrashLoop = true)
+      return@synchronized completeRecovery(ledger, recordCrashLoop = true, verifiedBundles)
     }
+
+    // Preflight can recover a prior failure before resolving against the local base.
+    // Only the final bundle loader selection begins the new attempt.
+    if (!recordAttempt) return@synchronized StartupSelection(path)
 
     val attempt = ActiveAttempt(
       hash = hash,
@@ -299,9 +407,13 @@ internal class BundleDropStartupRecoveryController(
     StartupSelection(path, hash, attempt.attemptId)
   }
 
-  fun resolvePassive(): String? = synchronized(STORAGE_LOCK) {
-    val path = BundleDropOtaResolver.readCurrentPointer(bundleDropRoot) ?: return@synchronized null
-    val hash = hashFromBundlePath(path) ?: return@synchronized null
+  fun resolvePassive(
+    verifiedCurrent: BundleDropOtaResolver.VerifiedBundle? = null,
+  ): String? = synchronized(STORAGE_LOCK) {
+    val current = verifiedCurrent?.takeIf { it.hash == readPointerHash(CURRENT_POINTER) }
+      ?: BundleDropOtaResolver.readCurrentVerified(bundleDropRoot)
+      ?: return@synchronized null
+    val hash = current.hash
     val ledger = try {
       readLedgerWithLegacyImport()
     } catch (_: IncompatibleLedgerException) {
@@ -320,7 +432,9 @@ internal class BundleDropStartupRecoveryController(
         ledger.policy != null -> ledger.candidateRuntimeVersion
       else -> null
     }
-    if (!isCurrentBundleEligible(ledger, hash, recordedRuntimeVersion)) null else path
+    if (ledger.binaryIdentity != binaryIdentity || expectedRuntimeVersion.isNullOrBlank() ||
+      recordedRuntimeVersion != expectedRuntimeVersion || current.runtimeVersion != expectedRuntimeVersion
+    ) null else current.path
   }
 
   fun markHealthy(hash: String, attemptId: String): Boolean = synchronized(STORAGE_LOCK) {
@@ -386,16 +500,23 @@ internal class BundleDropStartupRecoveryController(
     persist(ledger.copy(revokedHashes = hashes))
   }
 
-  fun rollbackStartupBundle(forceEmbedded: Boolean): RollbackResult = synchronized(STORAGE_LOCK) {
+  fun rollbackStartupBundle(
+    forceEmbedded: Boolean,
+    verifiedFallbacks: Map<String, BundleDropOtaResolver.VerifiedBundle>? = null,
+  ): RollbackResult = synchronized(STORAGE_LOCK) {
     val ledger = readLedgerWithLegacyImport()
-    val currentHash = currentHash()
+    val currentHash = if (verifiedFallbacks == null) currentHash() else readPointerHash(CURRENT_POINTER)
     val targetHash = if (forceEmbedded) {
       null
     } else {
-      selectKnownGoodHash(ledger, excludedHash = currentHash)
+      selectKnownGoodHash(ledger, excludedHash = currentHash, verifiedFallbacks = verifiedFallbacks)
     }
     if (targetHash != null) {
-      val targetRuntimeVersion = BundleDropOtaResolver.readBundleRuntimeVersion(bundleDropRoot, targetHash)
+      val targetRuntimeVersion = if (verifiedFallbacks == null) {
+        BundleDropOtaResolver.readBundleRuntimeVersion(bundleDropRoot, targetHash)
+      } else {
+        verifiedFallbacks[targetHash]?.runtimeVersion
+      }
       writePointer(CURRENT_POINTER, targetHash)
       deletePointer(PREVIOUS_POINTER)
       persist(ledger.copy(
@@ -494,14 +615,27 @@ internal class BundleDropStartupRecoveryController(
     handler.postDelayed({ markHealthy(attempt.hash, attempt.attemptId) }, delayMillis)
   }
 
-  private fun completeRecovery(ledger: Ledger, recordCrashLoop: Boolean): StartupSelection {
+  private fun recoveryTargetHash(
+    ledger: Ledger,
+    failedHash: String,
+    verified: Map<String, BundleDropOtaResolver.VerifiedBundle>?,
+    current: String? = if (verified == null) currentHash() else readPointerHash(CURRENT_POINTER),
+    previous: String? = readPointerHash(PREVIOUS_POINTER),
+  ): String? {
+    return current?.takeIf { it != failedHash && isKnownGoodHash(ledger, it, verified) }
+      ?: selectKnownGoodHash(ledger, failedHash, verified)?.takeIf { previous == it }
+  }
+
+  private fun completeRecovery(
+    ledger: Ledger,
+    recordCrashLoop: Boolean,
+    verifiedBundles: Map<String, BundleDropOtaResolver.VerifiedBundle>?,
+  ): StartupSelection {
     val failedHash = ledger.rollbackFailedHash ?: ledger.candidateHash
       ?: return StartupSelection(null)
     val crashCount = ledger.rollbackCrashCount
-    val alreadyPromotedTarget = currentHash()
-      ?.takeIf { it != failedHash && isKnownGoodHash(ledger, it) }
-    val targetHash = alreadyPromotedTarget ?: selectKnownGoodHash(ledger, failedHash)
-      ?.takeIf { readPointerHash(PREVIOUS_POINTER) == it }
+    val targetHash = recoveryTargetHash(ledger, failedHash, verifiedBundles)
+    val target = targetHash?.let { bundleProof(it, verifiedBundles) }
     val recoveryTarget: String
 
     if (targetHash != null) {
@@ -531,13 +665,9 @@ internal class BundleDropStartupRecoveryController(
     persist(ledger.copy(
       phase = PHASE_RECOVERED,
       candidateHash = targetHash,
-      candidateRuntimeVersion = targetHash?.let {
-        BundleDropOtaResolver.readBundleRuntimeVersion(bundleDropRoot, it)
-      },
+      candidateRuntimeVersion = target?.runtimeVersion,
       stableHash = targetHash,
-      stableRuntimeVersion = targetHash?.let {
-        BundleDropOtaResolver.readBundleRuntimeVersion(bundleDropRoot, it)
-      },
+      stableRuntimeVersion = target?.runtimeVersion,
       previousStableHash = null,
       previousStableRuntimeVersion = null,
       policy = null,
@@ -555,17 +685,16 @@ internal class BundleDropStartupRecoveryController(
       rollbackReason = null,
     ))
     failpoint(FAIL_AFTER_RECOVERED)
-    return StartupSelection(
-      bundlePath = targetHash?.let { BundleDropOtaResolver.readBundleForHash(bundleDropRoot, it) },
-    )
+    return StartupSelection(bundlePath = target?.path)
   }
 
   private fun discardUnpublishedArm(
     ledger: Ledger,
     currentPath: String?,
     currentHash: String?,
+    verifiedBundles: Map<String, BundleDropOtaResolver.VerifiedBundle>?,
   ): StartupSelection {
-    val stableCurrentHash = currentHash?.takeIf { isKnownGoodHash(ledger, it) }
+    val stableCurrentHash = currentHash?.takeIf { isKnownGoodHash(ledger, it, verifiedBundles) }
     deletePointer(PREVIOUS_POINTER)
 
     if (stableCurrentHash == null) {
@@ -585,13 +714,10 @@ internal class BundleDropStartupRecoveryController(
       return StartupSelection(null)
     }
 
-    val stableRuntimeVersion = BundleDropOtaResolver.readBundleRuntimeVersion(
-      bundleDropRoot,
-      stableCurrentHash,
-    )
-    val previousStableHash = selectKnownGoodHash(ledger, excludedHash = stableCurrentHash)
+    val stableRuntimeVersion = bundleProof(stableCurrentHash, verifiedBundles)?.runtimeVersion
+    val previousStableHash = selectKnownGoodHash(ledger, stableCurrentHash, verifiedBundles)
     val previousStableRuntimeVersion = previousStableHash?.let {
-      BundleDropOtaResolver.readBundleRuntimeVersion(bundleDropRoot, it)
+      bundleProof(it, verifiedBundles)?.runtimeVersion
     }
     persist(ledger.copy(
       phase = PHASE_STABLE,
@@ -612,8 +738,11 @@ internal class BundleDropStartupRecoveryController(
     return StartupSelection(currentPath)
   }
 
-  private fun recoverFromCorruptLedger(): StartupSelection {
-    val failedHash = currentHash()
+  private fun recoverFromCorruptLedger(
+    verifiedBundles: Map<String, BundleDropOtaResolver.VerifiedBundle>?,
+  ): StartupSelection {
+    val failedHash = if (verifiedBundles == null) currentHash()
+    else readPointerHash(CURRENT_POINTER)?.takeIf(verifiedBundles::containsKey)
     deletePointer(CURRENT_POINTER)
     deletePointer(PREVIOUS_POINTER)
     val quarantined = failedHash?.let(::setOf) ?: emptySet()
@@ -626,6 +755,12 @@ internal class BundleDropStartupRecoveryController(
     return StartupSelection(null)
   }
 
+  private fun bundleProof(
+    hash: String,
+    verifiedBundles: Map<String, BundleDropOtaResolver.VerifiedBundle>?,
+  ): BundleDropOtaResolver.VerifiedBundle? = if (verifiedBundles != null) verifiedBundles[hash]
+    else BundleDropOtaResolver.verifyBundle(File(File(bundleDropRoot, "bundles"), hash), hash)
+
   private fun resetForBinaryChange(): StartupSelection {
     deletePointer(CURRENT_POINTER)
     deletePointer(PREVIOUS_POINTER)
@@ -636,12 +771,22 @@ internal class BundleDropStartupRecoveryController(
     return StartupSelection(null)
   }
 
-  private fun selectKnownGoodHash(ledger: Ledger, excludedHash: String?): String? {
+  private fun selectKnownGoodHash(
+    ledger: Ledger,
+    excludedHash: String?,
+    verifiedFallbacks: Map<String, BundleDropOtaResolver.VerifiedBundle>? = null,
+  ): String? {
     val candidates = listOfNotNull(ledger.stableHash, ledger.previousStableHash).distinct()
-    return candidates.firstOrNull { hash -> hash != excludedHash && isKnownGoodHash(ledger, hash) }
+    return candidates.firstOrNull { hash ->
+      hash != excludedHash && isKnownGoodHash(ledger, hash, verifiedFallbacks)
+    }
   }
 
-  private fun isKnownGoodHash(ledger: Ledger, hash: String): Boolean {
+  private fun isKnownGoodHash(
+    ledger: Ledger,
+    hash: String,
+    verifiedFallbacks: Map<String, BundleDropOtaResolver.VerifiedBundle>? = null,
+  ): Boolean {
     val recordedRuntimeVersion = when (hash) {
       ledger.stableHash -> ledger.stableRuntimeVersion
       ledger.previousStableHash -> ledger.previousStableRuntimeVersion
@@ -652,8 +797,11 @@ internal class BundleDropStartupRecoveryController(
       hash !in ledger.quarantinedHashes &&
       hash !in ledger.revokedHashes &&
       recordedRuntimeVersion == expectedRuntimeVersion &&
-      BundleDropOtaResolver.readBundleForHash(bundleDropRoot, hash) != null &&
-      BundleDropOtaResolver.readBundleRuntimeVersion(bundleDropRoot, hash) == expectedRuntimeVersion
+      (if (verifiedFallbacks == null) {
+        BundleDropOtaResolver.readBundleRuntimeVersion(bundleDropRoot, hash) == expectedRuntimeVersion
+      } else {
+        verifiedFallbacks[hash]?.runtimeVersion == expectedRuntimeVersion
+      })
   }
 
   private fun isCurrentBundleEligible(
@@ -668,6 +816,19 @@ internal class BundleDropStartupRecoveryController(
       hash !in ledger.revokedHashes &&
       currentHash() == hash &&
       BundleDropOtaResolver.readBundleRuntimeVersion(bundleDropRoot, hash) == expectedRuntimeVersion
+  }
+
+  private fun readLedgerForProof(): Ledger {
+    val base = ledgerFile().baseFile
+    // AtomicFile.openRead may repair journals. Preview only committed bytes.
+    val legacyBackup = File(base.path + ".bak")
+    val committed = if (legacyBackup.isFile) legacyBackup else base
+    val ledger = if (committed.isFile) ledgerFromJson(JSONObject(committed.readText()))
+      else Ledger(binaryIdentity = binaryIdentity)
+    if (ledger.binaryIdentity != binaryIdentity) throw IncompatibleLedgerException()
+    return if (ledger.legacyStateImported) ledger else ledger.copy(
+      quarantinedHashes = ledger.quarantinedHashes + readLegacyState(),
+    )
   }
 
   private fun readLedgerWithLegacyImport(): Ledger {
@@ -1036,7 +1197,10 @@ internal object BundleDropStartupRecovery {
 
   @Volatile private var startupAttemptHash: String? = null
   @Volatile private var startupAttemptId: String? = null
+  data class CapturedBundle(val path: String?)
+
   @Volatile private var startupSelectedHash: String? = null
+  @Volatile private var startupBundle: CapturedBundle? = null
   @Volatile private var contentListenerInstalled = false
   @Volatile private var scheduledHealthAttemptKey: String? = null
 
@@ -1060,6 +1224,7 @@ internal object BundleDropStartupRecovery {
       Log.e("BundleDrop", "Startup recovery failed closed to the embedded bundle", error)
       BundleDropStartupRecoveryController.StartupSelection(null)
     }
+    startupBundle = CapturedBundle(selection.bundlePath)
     startupAttemptHash = selection.attemptHash
     startupAttemptId = selection.attemptId
     startupSelectedHash = selection.bundlePath
@@ -1079,7 +1244,10 @@ internal object BundleDropStartupRecovery {
 
   fun startupSelectedHash(): String? = startupSelectedHash
 
+  fun capturedBundle(): CapturedBundle? = startupBundle
+
   fun clearStartupSelection() {
+    startupBundle = null
     startupAttemptHash = null
     startupAttemptId = null
     startupSelectedHash = null

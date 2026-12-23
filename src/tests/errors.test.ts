@@ -1,4 +1,4 @@
-import { BundleDropError, isBundleDropError, InstallPhaseError, isInstallPhaseError } from '../errors';
+import { BundleDropError, isBundleDropError } from '../errors';
 
 describe('errors', () => {
   it('creates a structured BundleDropError with context and cause', () => {
@@ -30,34 +30,5 @@ describe('errors', () => {
     expect(isBundleDropError(new Error('plain error'))).toBe(false);
     expect(isBundleDropError(null)).toBe(false);
     expect(isBundleDropError({ name: 'BundleDropError' })).toBe(true);
-  });
-
-  it('creates InstallPhaseError wrapping an Error cause', () => {
-    const cause = new Error('network failure');
-    const err = new InstallPhaseError('download', cause);
-
-    expect(err).toBeInstanceOf(Error);
-    expect(err.name).toBe('InstallPhaseError');
-    expect(err.phase).toBe('download');
-    expect(err.message).toBe('network failure');
-    expect(err.originalCause).toBe(cause);
-  });
-
-  it('creates InstallPhaseError wrapping a non-Error cause', () => {
-    const err = new InstallPhaseError('install', 'string cause');
-
-    expect(err.name).toBe('InstallPhaseError');
-    expect(err.phase).toBe('install');
-    expect(err.message).toBe('string cause');
-    expect(err.originalCause).toBe('string cause');
-  });
-
-  it('detects InstallPhaseError via the type guard', () => {
-    const phaseErr = new InstallPhaseError('download', new Error('net'));
-    expect(isInstallPhaseError(phaseErr)).toBe(true);
-    expect(isInstallPhaseError(new Error('plain'))).toBe(false);
-    expect(isInstallPhaseError(null)).toBe(false);
-    expect(isInstallPhaseError({ name: 'InstallPhaseError', phase: 'install' })).toBe(true);
-    expect(isInstallPhaseError({ name: 'InstallPhaseError' })).toBe(false);
   });
 });

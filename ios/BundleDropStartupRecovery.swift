@@ -107,6 +107,14 @@ struct BundleDropStartupRollbackResult: Equatable {
   let hash: String?
 }
 
+struct BundleDropStartupVerification {
+  fileprivate let bundles: [String: BundleDropOtaPointer]
+
+  func including(_ pointer: BundleDropOtaPointer) -> Self {
+    BundleDropStartupVerification(bundles: bundles.merging([pointer.hash: pointer]) { _, new in new })
+  }
+}
+
 /// Native-owned startup ledger. JavaScript may request transitions through the bridge,
 /// but it never writes this file directly.
 final class BundleDropStartupRecoveryController {
@@ -114,6 +122,76 @@ final class BundleDropStartupRecoveryController {
   private static let ledgerCommitLock = NSLock()
 
   typealias Failpoint = (String) throws -> Void
+
+  private var startupVerification: BundleDropStartupVerification?
+
+  func prepareStartupVerification(additionalHash: String? = nil) -> BundleDropStartupVerification {
+    let ledger = try? readLedgerFromDisk()
+    let hashes = Set([
+      pointerHash("current.json"), pointerHash("previous.json"),
+      ledger?.pendingTransition?.targetHash, additionalHash,
+    ].compactMap { $0 })
+    let bundles = Dictionary(uniqueKeysWithValues: hashes.compactMap { hash in
+      BundleDropOtaResolver.readBundle(
+        hash: hash, bundleDropRoot: bundleDropRoot, expectedRuntimeVersion: expectedRuntimeVersion,
+        fileManager: fileManager
+      ).map { (hash, $0) }
+    })
+    return BundleDropStartupVerification(bundles: bundles)
+  }
+
+  func withStartupVerification<T>(_ verification: BundleDropStartupVerification?, _ work: () throws -> T) rethrows -> T {
+    try withLock {
+      let previous = startupVerification
+      startupVerification = verification ?? previous
+      defer { startupVerification = previous }
+      return try work()
+    }
+  }
+
+  private func pointerHash(_ filename: String) -> String? {
+    BundleDropOtaResolver.readPointerHash(named: filename, bundleDropRoot: bundleDropRoot, fileManager: fileManager)
+  }
+
+  private func verifiedPointer(_ filename: String) -> BundleDropOtaPointer? {
+    guard let hash = pointerHash(filename) else { return nil }
+    return verifiedBundle(hash)
+  }
+
+  private func verifiedBundle(_ hash: String) -> BundleDropOtaPointer? {
+    if let startupVerification { return startupVerification.bundles[hash] }
+    return BundleDropOtaResolver.readBundle(
+      hash: hash, bundleDropRoot: bundleDropRoot, expectedRuntimeVersion: expectedRuntimeVersion, fileManager: fileManager
+    )
+  }
+
+  func reconcileBeforePreflight() {
+    withLock {
+      guard hasExpectedIdentity,
+            var ledger = try? readLedgerImportingLegacyState() else { return }
+      do {
+        if ledger.pendingTransition != nil {
+          try completePendingTransition(ledger: &ledger)
+          return
+        }
+        guard let current = verifiedPointer("current.json") else { return }
+        if ledger.revokedHashes.contains(current.hash) || ledger.quarantinedHashes.contains(current.hash) {
+          _ = try recover(failedHash: current.hash, crashCount: ledger.activeAttempt?.unacknowledgedLaunchCount ?? 0,
+                          quarantine: ledger.quarantinedHashes.contains(current.hash), emitEvent: false, ledger: &ledger)
+          return
+        }
+        guard ledger.phase == .launching, ledger.candidateHash == current.hash,
+              let attempt = ledger.activeAttempt, attempt.processToken != processToken,
+              let policy = ledger.policy, policy.maxCrashCount > 0,
+              attempt.unacknowledgedLaunchCount >= policy.maxCrashCount - 1 else { return }
+        _ = try recover(failedHash: current.hash, crashCount: attempt.unacknowledgedLaunchCount + 1,
+                        quarantine: true, emitEvent: true, ledger: &ledger)
+      } catch {
+        // Final selection still goes through the recovery controller's
+        // fail-closed path when a transition cannot be committed here.
+      }
+    }
+  }
 
   private let bundleDropRoot: URL
   private let expectedRuntimeVersion: String?
@@ -178,12 +256,7 @@ final class BundleDropStartupRecoveryController {
             healthyAfterSec >= 0 else {
         throw BundleDropStartupRecoveryError.invalidPolicy
       }
-      guard let candidate = BundleDropOtaResolver.readBundle(
-        hash: hash,
-        bundleDropRoot: bundleDropRoot,
-        expectedRuntimeVersion: expectedRuntimeVersion,
-        fileManager: fileManager
-      ) else {
+      guard let candidate = verifiedBundle(hash) else {
         throw BundleDropStartupRecoveryError.candidateUnavailable
       }
       try failpoint?("afterCandidateVerified")
@@ -196,12 +269,7 @@ final class BundleDropStartupRecoveryController {
         throw BundleDropStartupRecoveryError.candidateIneligible
       }
 
-      let current = BundleDropOtaResolver.readPointer(
-        named: "current.json",
-        bundleDropRoot: bundleDropRoot,
-        expectedRuntimeVersion: expectedRuntimeVersion,
-        fileManager: fileManager
-      )
+      let current = verifiedPointer("current.json")
       let requestedPolicy = BundleDropStartupRecoveryPolicy(
         maxCrashCount: maxCrashCount,
         healthCheckMode: healthCheckMode,
@@ -233,12 +301,7 @@ final class BundleDropStartupRecoveryController {
         return BundleDropStartupActivationResult(hash: hash, bundleURL: candidate.bundleURL)
       }
 
-      let previousPointer = BundleDropOtaResolver.readPointer(
-        named: "previous.json",
-        bundleDropRoot: bundleDropRoot,
-        expectedRuntimeVersion: expectedRuntimeVersion,
-        fileManager: fileManager
-      )
+      let previousPointer = verifiedPointer("previous.json")
       let currentIsProvenStable = current?.hash == ledger.stableHash
       let previousIsProvenStable = previousPointer?.hash == ledger.stableHash
       let fallbackHash: String?
@@ -285,12 +348,7 @@ final class BundleDropStartupRecoveryController {
         if ledger.pendingTransition != nil {
           try completePendingTransition(ledger: &ledger)
         }
-        guard let current = BundleDropOtaResolver.readPointer(
-          named: "current.json",
-          bundleDropRoot: bundleDropRoot,
-          expectedRuntimeVersion: expectedRuntimeVersion,
-          fileManager: fileManager
-        ) else {
+        guard let current = verifiedPointer("current.json") else {
           if ledger.phase == .armed {
             let fallback = ledger.stableHash.flatMap { hash in
               verifiedPreviousPointer(hash: hash, ledger: ledger)
@@ -499,12 +557,7 @@ final class BundleDropStartupRecoveryController {
     withLock {
       guard hasExpectedIdentity else { return nil }
       do {
-        guard let current = BundleDropOtaResolver.readPointer(
-          named: "current.json",
-          bundleDropRoot: bundleDropRoot,
-          expectedRuntimeVersion: expectedRuntimeVersion,
-          fileManager: fileManager
-        ), let ledger = try readLedgerFromDisk() else {
+        guard let current = verifiedPointer("current.json"), let ledger = try readLedgerFromDisk() else {
           return nil
         }
         guard ledger.binaryIdentity == expectedBinaryIdentity,
@@ -586,12 +639,7 @@ final class BundleDropStartupRecoveryController {
       var ledger = try readLedgerImportingLegacyState()
       let continuingEmbeddedReload = embeddedReloadRevision == ledger.revision
       embeddedReloadRevision = nil
-      let current = BundleDropOtaResolver.readPointer(
-        named: "current.json",
-        bundleDropRoot: bundleDropRoot,
-        expectedRuntimeVersion: expectedRuntimeVersion,
-        fileManager: fileManager
-      )
+      let current = verifiedPointer("current.json")
       let fallbackHash = forceEmbedded ? nil : provenFallbackHash(
         failedHash: current?.hash,
         ledger: ledger
@@ -766,12 +814,7 @@ final class BundleDropStartupRecoveryController {
     }
     let failpointPrefix = transition.kind == "recovery" ? "recoveryCurrent" : "rollbackCurrent"
     if let targetHash = transition.targetHash {
-      guard BundleDropOtaResolver.readBundle(
-        hash: targetHash,
-        bundleDropRoot: bundleDropRoot,
-        expectedRuntimeVersion: expectedRuntimeVersion,
-        fileManager: fileManager
-      ) != nil else {
+      guard verifiedBundle(targetHash) != nil else {
         throw BundleDropStartupRecoveryError.candidateUnavailable
       }
       try writePointer(named: "current.json", hash: targetHash, failpointPrefix: failpointPrefix)
@@ -796,12 +839,7 @@ final class BundleDropStartupRecoveryController {
           !ledger.revokedHashes.contains(hash) else {
       return false
     }
-    return BundleDropOtaResolver.readBundle(
-      hash: hash,
-      bundleDropRoot: bundleDropRoot,
-      expectedRuntimeVersion: expectedRuntimeVersion,
-      fileManager: fileManager
-    ) != nil
+    return verifiedBundle(hash) != nil
   }
 
   private func provenFallbackHash(
@@ -827,12 +865,7 @@ final class BundleDropStartupRecoveryController {
           !ledger.revokedHashes.contains(hash) else {
       return nil
     }
-    let previous = BundleDropOtaResolver.readPointer(
-      named: "previous.json",
-      bundleDropRoot: bundleDropRoot,
-      expectedRuntimeVersion: expectedRuntimeVersion,
-      fileManager: fileManager
-    )
+    let previous = verifiedPointer("previous.json")
     return previous?.hash == hash ? previous : nil
   }
 
@@ -943,12 +976,7 @@ final class BundleDropStartupRecoveryController {
       return BundleDropStartupSelection(bundleURL: nil, attemptHash: nil, attemptId: nil)
     }
 
-    let currentHash = BundleDropOtaResolver.readPointer(
-      named: "current.json",
-      bundleDropRoot: bundleDropRoot,
-      expectedRuntimeVersion: expectedRuntimeVersion,
-      fileManager: fileManager
-    )?.hash
+    let currentHash = verifiedPointer("current.json")?.hash
     var replacement = BundleDropStartupRecoveryLedger()
     replacement.revision = 1
     replacement.binaryIdentity = binaryIdentity

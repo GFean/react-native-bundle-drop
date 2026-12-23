@@ -3,6 +3,308 @@ import XCTest
 @testable import BundleDropIOSCore
 
 final class BundleDropStartupRecoveryTests: XCTestCase {
+  func testPreverifiedStartupCommitsOneAttemptAndChecksLatestRecoveryAuthority() throws {
+    let candidate = try makeBundle(contents: String(repeating: "native ota", count: 180))
+    let controller = makeController(ids: ["native-startup-attempt"])
+    let proof = controller.prepareStartupVerification(additionalHash: candidate.hash)
+    try controller.withStartupVerification(proof) {
+      _ = try controller.activateCandidate(hash: candidate.hash, maxCrashCount: 2, healthCheckMode: "manual", healthyAfterSec: 0)
+      let first = controller.selectStartupBundle()
+      XCTAssertEqual(first.bundleURL, candidate.bundleURL)
+      XCTAssertEqual(first.attemptId, "native-startup-attempt")
+      XCTAssertEqual(controller.selectStartupBundle(), first)
+    }
+    XCTAssertEqual(try readLedger().activeAttempt?.unacknowledgedLaunchCount, 0)
+    try controller.setRevokedHashes([candidate.hash])
+    let recovered = controller.withStartupVerification(proof) { controller.selectStartupBundle() }
+    XCTAssertNil(recovered.bundleURL)
+    XCTAssertNil(recovered.attemptId)
+  }
+
+  func testPreflightReconcilesPriorCrashThresholdWithoutBeginningAnAttempt() throws {
+    let stable = try makeBundle(contents: "healthy fallback")
+    try establishNativeStable(stable.hash)
+    let failed = try makeBundle(contents: "probationary OTA")
+    let prior = makeController(ids: ["previous-attempt"])
+    _ = try prior.activateCandidate(hash: failed.hash, maxCrashCount: 1, healthCheckMode: "manual", healthyAfterSec: 0)
+    XCTAssertEqual(prior.selectStartupBundle().attemptId, "previous-attempt")
+    let replacement = try makeBundle(contents: "early native update")
+    let launch = makeController(ids: ["previous-crash-event", "first-attempt-in-new-process"])
+    let proof = launch.prepareStartupVerification(additionalHash: replacement.hash)
+    try launch.withStartupVerification(proof) {
+      launch.reconcileBeforePreflight()
+      let reconciled = try readLedger()
+      XCTAssertEqual(reconciled.quarantinedHashes, [failed.hash])
+      XCTAssertEqual(reconciled.pendingRecoveryEvents.first?.id, "previous-crash-event")
+      XCTAssertEqual(reconciled.pendingRecoveryEvents.first?.crashCount, 1)
+      XCTAssertNil(reconciled.activeAttempt)
+      XCTAssertEqual(launch.passiveCurrentBundle(), stable.bundleURL)
+      _ = try launch.activateCandidate(hash: replacement.hash, maxCrashCount: 1, healthCheckMode: "manual", healthyAfterSec: 0)
+      let first = launch.selectStartupBundle()
+      XCTAssertEqual(first.bundleURL, replacement.bundleURL)
+      XCTAssertEqual(first.attemptId, "first-attempt-in-new-process")
+    }
+  }
+
+  func testNativeInstallerReconstructsPatchAndVerifiesSameTargetZipFallback() async throws {
+    let initial = try makeBundle(contents: "native OTA base")
+    let next = try makeBundle(contents: "native OTA target")
+    let bundle = next.bundleURL.deletingLastPathComponent()
+    let zip = try archive(bundle)
+    let patchDirectory = tempRoot.appendingPathComponent("patch")
+    let replacement = patchDirectory.appendingPathComponent("files/full")
+    try FileManager.default.createDirectory(at: replacement, withIntermediateDirectories: true)
+    try FileManager.default.copyItem(at: next.bundleURL, to: replacement.appendingPathComponent("main.jsbundle"))
+    try FileManager.default.copyItem(at: bundle.appendingPathComponent("bundle-manifest.json"),
+                                     to: patchDirectory.appendingPathComponent("bundle-manifest.json"))
+    let patch = try archive(patchDirectory)
+    let manifest = try BundleDropOtaJSON.object(Data(contentsOf: bundle.appendingPathComponent("bundle-manifest.json")))
+    let signed: [String: Any] = [
+      "manifestHash": try XCTUnwrap(manifest["manifestHash"]), "jsBundleHash": try XCTUnwrap(manifest["jsBundleHash"]),
+      "fullBundleHash": try BundleDropFileOps.sha256File(zip.path),
+    ]
+    let decision: [String: Any] = [
+      "action": "INSTALL", "mode": "patch", "baseHash": initial.hash, "hash": next.hash,
+      "runtimeVersion": runtimeVersion, "runtimeDelivery": signed,
+      "patchSet": [
+        "algorithm": "asset-only-v1", "patchSetHash": try BundleDropFileOps.sha256File(patch.path),
+        "patchesUrl": "https://cdn.example.test/patch.zip",
+      ],
+      "fallback": ["mode": "full", "downloadUrl": "https://cdn.example.test/full.zip"],
+    ]
+    try FileManager.default.removeItem(at: bundle)
+    let staleTarget = tempRoot.appendingPathComponent("bundles/_patch_target_\(next.hash)")
+    let nativeOrphan = staleTarget.appendingPathComponent("native-\(UUID().uuidString)")
+    let legacyWorkspace = staleTarget.appendingPathComponent("legacy-file")
+    try FileManager.default.createDirectory(at: nativeOrphan, withIntermediateDirectories: true)
+    try Data().write(to: legacyWorkspace)
+
+    for patchRejected in [false, true] {
+      var requests: [String] = []
+      var reportedFailure = false
+      var input = decision
+      if patchRejected { input.removeValue(forKey: "runtimeDelivery") }
+      let output = try await BundleDropOtaInstaller.prepare(
+        input, root: tempRoot, currentHash: initial.hash, runtime: runtimeVersion, skipPatch: false,
+        canContinue: { true }, reportPatchFailure: { reportedFailure = true }, progress: { _ in },
+        download: { url, destination in
+          requests.append(url)
+          try FileManager.default.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
+          if url.hasSuffix("patch.zip"), patchRejected { throw BundleDropOtaError.http(403) }
+          try FileManager.default.copyItem(at: url.hasSuffix("patch.zip") ? patch : zip, to: destination)
+        }
+      )
+      defer { output.removeTemporaryFiles() }
+      XCTAssertEqual(output.manifest["bundleHash"] as? String, next.hash)
+      XCTAssertEqual(try String(contentsOf: output.source.appendingPathComponent("main.jsbundle")), "native OTA target")
+      XCTAssertEqual(reportedFailure, patchRejected)
+      XCTAssertEqual(requests, patchRejected
+                     ? ["https://cdn.example.test/patch.zip", "https://cdn.example.test/full.zip"]
+                     : ["https://cdn.example.test/patch.zip"])
+      XCTAssertFalse(FileManager.default.fileExists(atPath: nativeOrphan.path))
+      XCTAssertTrue(FileManager.default.fileExists(atPath: legacyWorkspace.path))
+    }
+
+    do {
+      _ = try await BundleDropOtaInstaller.prepare(
+        decision, root: tempRoot, currentHash: initial.hash, runtime: runtimeVersion, skipPatch: false,
+        canContinue: { true }, reportPatchFailure: { XCTFail("Managed authorization failures need a refresh") },
+        progress: { _ in }, download: { url, _ in
+          XCTAssertEqual(url, "https://cdn.example.test/patch.zip")
+          throw BundleDropOtaError.http(401)
+        }
+      )
+      XCTFail("Accepted an unauthorized managed patch")
+    } catch let error as BundleDropOtaInstaller.TransportError {
+      XCTAssertTrue(error.authorizationRejected)
+      XCTAssertEqual(error.source, .patchZip)
+    }
+  }
+
+  func testNativeInstallerReconstructsXdeltaIntoPrivateWorkspace() async throws {
+    let root = tempRoot.appendingPathComponent("bundle-drop")
+    let targetText = "Bundle Drop xdelta target fixture\nline two\n"
+    let base = try makeBundle(contents: "Bundle Drop xdelta base fixture\nline one\n", bundleRoot: root)
+    let target = try makeBundle(contents: targetText, bundleRoot: root)
+    let targetDirectory = target.bundleURL.deletingLastPathComponent()
+    let patchDirectory = tempRoot.appendingPathComponent("delta")
+    let deltaFiles = patchDirectory.appendingPathComponent("files/xdelta")
+    try FileManager.default.createDirectory(at: deltaFiles, withIntermediateDirectories: true)
+    let delta = Data([
+      0xd6, 0xc3, 0xc4, 0x00, 0x04, 0x15, 0x74, 0x61, 0x72, 0x67, 0x65, 0x74,
+      0x2e, 0x74, 0x78, 0x74, 0x2f, 0x2f, 0x62, 0x61, 0x73, 0x65, 0x2e, 0x74,
+      0x78, 0x74, 0x2f, 0x05, 0x25, 0x00, 0x1a, 0x2b, 0x00, 0x0a, 0x05, 0x02,
+      0x5d, 0x5e, 0x0f, 0xb6, 0x74, 0x61, 0x72, 0x67, 0x65, 0x74, 0x74, 0x77,
+      0x6f, 0x0a, 0x13, 0x13, 0x07, 0x1e, 0x05, 0x00, 0x17,
+    ])
+    try delta.write(to: deltaFiles.appendingPathComponent("main.jsbundle.vcdiff"))
+    let manifest = targetDirectory.appendingPathComponent("bundle-manifest.json")
+    try FileManager.default.copyItem(at: manifest, to: patchDirectory.appendingPathComponent("bundle-manifest.json"))
+    let zip = try archive(patchDirectory)
+    try FileManager.default.removeItem(at: targetDirectory)
+
+    let decision: [String: Any] = [
+      "action": "INSTALL", "mode": "patch", "baseHash": base.hash, "hash": target.hash,
+      "runtimeVersion": runtimeVersion, "patchSet": [
+        "algorithm": "xdelta3-vcdiff", "patchSetHash": try BundleDropFileOps.sha256File(zip.path),
+        "patchesUrl": "https://cdn.example.test/patch.zip",
+      ],
+    ]
+    let output = try await BundleDropOtaInstaller.prepare(
+      decision, root: root, currentHash: base.hash, runtime: runtimeVersion, skipPatch: false,
+      canContinue: { true }, reportPatchFailure: { XCTFail("The xdelta patch should not need a fallback") },
+      progress: { _ in }, download: { url, destination in
+        XCTAssertTrue(url.hasSuffix("patch.zip"))
+        try FileManager.default.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try FileManager.default.copyItem(at: zip, to: destination)
+      }
+    )
+    defer { output.removeTemporaryFiles() }
+    XCTAssertEqual(try String(contentsOf: output.source.appendingPathComponent("main.jsbundle")), targetText)
+    XCTAssertEqual(output.manifest["bundleHash"] as? String, target.hash)
+  }
+
+  func testFullFallbackFinishesWhilePatchFailureReportIsPending() async throws {
+    let stable = try makeBundle(contents: "healthy fallback")
+    try establishNativeStable(stable.hash)
+    let next = try makeBundle(contents: "new full target")
+    let target = next.bundleURL.deletingLastPathComponent()
+    let zip = try archive(target)
+    try FileManager.default.removeItem(at: target)
+
+    let patchURL = "https://cdn.example.test/patch.zip"
+    let fullURL = "https://cdn.example.test/full.zip"
+    let decision: [String: Any] = [
+      "action": "INSTALL", "mode": "patch", "baseHash": stable.hash, "hash": next.hash,
+      "runtimeVersion": runtimeVersion,
+      "patchSet": [
+        "algorithm": "asset-only-v1", "patchSetHash": String(repeating: "a", count: 64), "patchesUrl": patchURL,
+      ],
+      "fallback": ["mode": "full", "downloadUrl": fullURL],
+    ]
+    let config = BundleDropOtaConfiguration(
+      serverUrl: "https://api.example.test", project: .init(slug: "demo", apiKey: "fixture"),
+      rollback: .init(maxCrashCount: 2, healthCheckMode: "manual", healthyAfterSec: 0), runtimeDelivery: nil
+    )
+    let context = BundleDropOtaDelivery.Context(
+      request: .init(config: config, channelName: "stable", environment: nil, policy: .immediate),
+      runtime: runtimeVersion, hash: stable.hash, currentChannel: nil, currentVersion: nil,
+      installId: "report-test", properties: [:], rejected: [], algorithms: ["asset-only-v1"]
+    )
+
+    let scenarios: [(reportError: URLError.Code?, failFull: Bool)] = [
+      (nil, false), (.cannotConnectToHost, false), (.timedOut, false), (.timedOut, true),
+    ]
+    for scenario in scenarios {
+      let started = expectation(description: "One bounded report for the failed patch")
+      started.assertForOverFulfill = true
+      let returned = expectation(description: "The report returned")
+      let (hold, release) = AsyncStream<Void>.makeStream()
+      defer { release.finish() }
+      let delivery = BundleDropOtaDelivery(root: tempRoot, documents: tempRoot, post: { path, _, body, timeout in
+        XCTAssertEqual(path, "patch/apply-failure")
+        XCTAssertEqual(timeout, 1.5)
+        XCTAssertEqual(body["targetHash"] as? String, next.hash)
+        XCTAssertEqual(body["baseHash"] as? String, stable.hash)
+        started.fulfill()
+        for await _ in hold {}
+        defer { returned.fulfill() }
+        if let error = scenario.reportError { throw URLError(error) }
+        return Data()
+      })
+      var requests: [String] = []
+      do {
+        let result = try await BundleDropOtaInstaller.prepare(
+          decision, root: tempRoot, currentHash: stable.hash, runtime: runtimeVersion, skipPatch: false,
+          canContinue: { true }, reportPatchFailure: { delivery.reportPatchFailure(decision, context: context) },
+          progress: { _ in }, download: { url, destination in
+            requests.append(url)
+            if url == patchURL { throw BundleDropOtaError.http(500) }
+            XCTAssertEqual(url, fullURL)
+            await self.fulfillment(of: [started], timeout: 2)
+            if scenario.failFull { throw BundleDropOtaError.http(503) }
+            try FileManager.default.createDirectory(at: destination.deletingLastPathComponent(),
+                                                    withIntermediateDirectories: true)
+            try FileManager.default.copyItem(at: zip, to: destination)
+          }
+        )
+        defer { result.removeTemporaryFiles() }
+        XCTAssertFalse(scenario.failFull)
+        XCTAssertEqual(result.manifest["bundleHash"] as? String, next.hash)
+      } catch let error as BundleDropOtaInstaller.TransportError {
+        XCTAssertTrue(scenario.failFull)
+        XCTAssertEqual(error.source, .fullZip)
+        XCTAssertEqual(makeController().passiveCurrentBundle(), stable.bundleURL)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: target.path))
+      }
+      XCTAssertEqual(requests, [patchURL, fullURL])
+      release.finish()
+      await fulfillment(of: [returned], timeout: 2)
+    }
+  }
+
+  func testNativeInstallerMaterializesAndVerifiesContentAddressedAssets() async throws {
+    let asset = "assets/icon.png"
+    let base = try makeBundle(contents: "unchanged JS")
+    let target = try makeBundle(contents: "unchanged JS", assets: [asset: "new asset"])
+    let bundle = target.bundleURL.deletingLastPathComponent()
+    let patchDirectory = tempRoot.appendingPathComponent("asset-patch")
+    let assetsDirectory = tempRoot.appendingPathComponent("external-assets")
+    try FileManager.default.createDirectory(at: patchDirectory, withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(at: assetsDirectory.appendingPathComponent("assets"), withIntermediateDirectories: true)
+    try FileManager.default.copyItem(at: bundle.appendingPathComponent("bundle-manifest.json"),
+                                     to: patchDirectory.appendingPathComponent("bundle-manifest.json"))
+    try FileManager.default.copyItem(at: bundle.appendingPathComponent(asset), to: assetsDirectory.appendingPathComponent(asset))
+    let patch = try archive(patchDirectory)
+    let assets = try archive(assetsDirectory)
+    try FileManager.default.removeItem(at: bundle)
+    let decision: [String: Any] = [
+      "action": "INSTALL", "mode": "patch", "baseHash": base.hash, "hash": target.hash,
+      "runtimeVersion": runtimeVersion, "patchSet": [
+        "algorithm": "asset-only-v1", "patchSetHash": try BundleDropFileOps.sha256File(patch.path),
+        "patchesUrl": "https://cdn.example.test/patch.zip", "assets": [
+          "missingAssetsUrl": "https://cdn.example.test/assets.zip",
+          "missingAssetsHash": try BundleDropFileOps.sha256File(assets.path),
+        ],
+      ],
+    ]
+    for rejected in [false, true] {
+      var requests: [String] = []
+      do {
+        let output = try await BundleDropOtaInstaller.prepare(
+          decision, root: tempRoot, currentHash: base.hash, runtime: runtimeVersion, skipPatch: false,
+          canContinue: { true }, reportPatchFailure: { XCTFail("Unexpected patch fallback") }, progress: { _ in },
+          download: { url, destination in
+            requests.append(url)
+            try FileManager.default.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
+            if url.hasSuffix("assets.zip"), rejected { throw BundleDropOtaError.http(403) }
+            try FileManager.default.copyItem(at: url.hasSuffix("patch.zip") ? patch : assets, to: destination)
+          }
+        )
+        defer { output.removeTemporaryFiles() }
+        XCTAssertFalse(rejected)
+        XCTAssertEqual(try String(contentsOf: output.source.appendingPathComponent(asset)), "new asset")
+        XCTAssertEqual(try String(contentsOf: output.source.appendingPathComponent("main.jsbundle")), "unchanged JS")
+      } catch let error as BundleDropOtaInstaller.TransportError {
+        XCTAssertTrue(rejected)
+        XCTAssertEqual(error.source, .assets)
+      }
+      XCTAssertEqual(requests, ["https://cdn.example.test/patch.zip", "https://cdn.example.test/assets.zip"])
+    }
+  }
+
+  private func archive(_ directory: URL) throws -> URL {
+    let output = tempRoot.appendingPathComponent("\(UUID().uuidString).zip")
+    let command = Process()
+    command.executableURL = URL(fileURLWithPath: "/usr/bin/zip")
+    command.currentDirectoryURL = directory
+    command.arguments = ["-q", "-r", output.path, "."]
+    try command.run()
+    command.waitUntilExit()
+    XCTAssertEqual(command.terminationStatus, 0)
+    return output
+  }
+
   func testRuntimeOwnedContentPreservesManualHealthAndRejectsStaleAutoCallbacks() throws {
     for mode in ["auto", "manual"] {
       let candidate = try makeBundle(contents: String(repeating: mode, count: 256))
@@ -1331,7 +1633,9 @@ final class BundleDropStartupRecoveryTests: XCTestCase {
     )
   }
 
-  private func makeBundle(contents: String, runtimeVersion: String? = nil) throws -> TestBundle {
+  private func makeBundle(
+    contents: String, runtimeVersion: String? = nil, bundleRoot: URL? = nil, assets: [String: String] = [:]
+  ) throws -> TestBundle {
     let files = [
       ManifestFile(
         path: "main.jsbundle",
@@ -1345,11 +1649,13 @@ final class BundleDropStartupRecoveryTests: XCTestCase {
         sha256: sha256("{}"),
         size: 2
       ),
-    ]
+    ] + assets.map { path, content in
+      ManifestFile(path: path, role: "asset", sha256: sha256(content), size: content.utf8.count)
+    }
     let canonicalFiles = files.sorted { $0.path.utf8.lexicographicallyPrecedes($1.path.utf8) }
     let fileJson = canonicalFiles.map(fileJson).joined(separator: ",")
     let bundleHash = sha256("{\"files\":[\(fileJson)],\"manifestVersion\":1}")
-    let bundleDirectory = tempRoot.appendingPathComponent("bundles/\(bundleHash)", isDirectory: true)
+    let bundleDirectory = (bundleRoot ?? tempRoot).appendingPathComponent("bundles/\(bundleHash)", isDirectory: true)
     try FileManager.default.createDirectory(at: bundleDirectory, withIntermediateDirectories: true)
     try contents.write(
       to: bundleDirectory.appendingPathComponent("main.jsbundle"),
@@ -1361,6 +1667,11 @@ final class BundleDropStartupRecoveryTests: XCTestCase {
       atomically: true,
       encoding: .utf8
     )
+    for (path, content) in assets {
+      let asset = bundleDirectory.appendingPathComponent(path)
+      try FileManager.default.createDirectory(at: asset.deletingLastPathComponent(), withIntermediateDirectories: true)
+      try content.write(to: asset, atomically: true, encoding: .utf8)
+    }
     let actualRuntime = runtimeVersion ?? self.runtimeVersion
     let jsHash = files[0].sha256
     let manifestHashFields = [

@@ -8,7 +8,6 @@ const os = require('node:os');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 
-const root = path.resolve(__dirname, '..');
 const nodeDirectory = path.dirname(process.execPath);
 const npmCli = [
   path.join(nodeDirectory, 'node_modules/npm/bin/npm-cli.js'),
@@ -35,8 +34,8 @@ function run(args, cwd, expectedStatus = 0, extraEnv = {}) {
 try {
   let tarball = process.argv[2] && path.resolve(process.argv[2]);
   if (!tarball) {
-    const packed = run([npmCli, 'pack', '--ignore-scripts', '--json', '--pack-destination', temporary], root);
-    tarball = path.join(temporary, JSON.parse(packed)[0].filename);
+    const { buildPackage } = require('./build-package.cjs');
+    tarball = path.join(temporary, buildPackage(temporary).filename);
   }
   const fixture = path.join(temporary, 'consumer');
   fs.mkdirSync(fixture);

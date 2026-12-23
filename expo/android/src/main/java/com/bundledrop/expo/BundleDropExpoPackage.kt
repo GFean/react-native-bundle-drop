@@ -6,9 +6,13 @@ import com.facebook.react.bridge.NativeModule
 import com.facebook.react.bridge.ReactApplicationContext
 import com.facebook.react.uimanager.ViewManager
 import expo.modules.core.interfaces.Package
+import expo.modules.core.interfaces.ReactActivityHandler
 import expo.modules.core.interfaces.ReactNativeHostHandler
 
 class BundleDropExpoPackage : Package, ReactPackage {
+  override fun createReactActivityHandlers(activityContext: Context): List<ReactActivityHandler> =
+    listOf(BundleDropExpoActivityHandler())
+
   override fun createReactNativeHostHandlers(
     context: Context,
   ): List<ReactNativeHostHandler> {

@@ -1,21 +1,5 @@
 import RNFS from '../native/fs';
 
-export async function cleanOrphanedTempZips(bundlesDir: string): Promise<number> {
-  try {
-    const entries = await RNFS.readDir(bundlesDir);
-    const temps = entries.filter(n =>
-      n.startsWith('_tmp_') ||
-      n.startsWith('_patch_') ||
-      n.startsWith('_patch_target_') ||
-      n.startsWith('_patch_assets_')
-    );
-    await Promise.all(temps.map(name => RNFS.unlink(`${bundlesDir}/${name}`)));
-    return temps.length;
-  } catch {
-    return 0;
-  }
-}
-
 export async function ensureDir(dir: string) {
   if (!(await RNFS.exists(dir))) {
     await RNFS.mkdir(dir);

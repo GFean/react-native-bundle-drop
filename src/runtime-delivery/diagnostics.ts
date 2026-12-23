@@ -3,6 +3,12 @@ import { getBundleDropRuntimeConfig } from '../runtime/initState';
 export const RUNTIME_DELIVERY_DIAGNOSTIC_NAMES = [
   'manifest_hit',
   'dynamic_manifest',
+  'private_targeting_edge_hit',
+  'edge_generation_refresh',
+  'edge_generation_recovered',
+  'edge_generation_deferred',
+  'edge_manifest_missing',
+  'edge_invalid_channel',
   'origin_fallback',
   'invalid_signature',
   'unknown_key',
@@ -70,8 +76,4 @@ export function recordRuntimeDeliveryDiagnostic(
 
 export function getRuntimeDeliveryDiagnosticCounters(): RuntimeDeliveryDiagnosticCounters {
   return { ...counters };
-}
-
-export function resetRuntimeDeliveryDiagnosticsForTests(): void {
-  for (const name of RUNTIME_DELIVERY_DIAGNOSTIC_NAMES) counters[name] = 0;
 }

@@ -5,10 +5,12 @@ const loadUpdateStateModule = (overrides?: {
   bundleInfo?: Record<string, unknown> | null;
   readBundleInfoError?: Error;
   updateBundleInfoError?: Error;
+  activationError?: Error;
   reportError?: Error;
   failedHash?: string;
   recoveredManifest?: Record<string, unknown> | null;
   recoveredMetadata?: Record<string, unknown> | null;
+  recoveredChannel?: string;
   platform?: 'ios' | 'android';
 }) => {
   jest.resetModules();
@@ -26,6 +28,7 @@ const loadUpdateStateModule = (overrides?: {
   });
   const writeBundleInfoDurably = jest.fn(async (_info: Record<string, unknown>) => undefined);
   const deleteBundleInfo = jest.fn(async () => undefined);
+  const getInstalledReportChannel = jest.fn(async (_hash: string) => overrides?.recoveredChannel);
   const preserveInstalledReportHistory = jest.fn(async () => undefined);
   const reportInstalledIfReady = jest.fn(async (_state?: unknown) => {
     if (overrides?.reportError) {
@@ -37,9 +40,19 @@ const loadUpdateStateModule = (overrides?: {
   );
   const restartReactNativeNative = jest.fn();
   const isBundleHashFailed = jest.fn(async (hash?: string | null) => !!hash && hash === overrides?.failedHash);
-  const verifyBundleDir = jest.fn(async () => overrides?.recoveredManifest ?? null);
-  const readJsonFile = jest.fn(async () => overrides?.recoveredMetadata ?? {});
-  const fsExists = jest.fn(async () => overrides?.recoveredMetadata != null);
+  const getStaged = jest.fn(async () => {
+    const info = overrides?.bundleInfo;
+    return overrides?.bundlePath && info?.pendingApply ? { bundlePath: overrides.bundlePath, info } : null;
+  });
+  const activateStaged = jest.fn(async (_hash: string) => {
+    if (overrides?.activationError) throw overrides.activationError;
+    return true;
+  });
+  const fsExists = jest.fn(async (file: string) =>
+    (file.endsWith('/bundle-manifest.json') ? overrides?.recoveredManifest : overrides?.recoveredMetadata) != null);
+  const readFile = jest.fn(async (file: string, _encoding: string) => JSON.stringify(
+    file.endsWith('/bundle-manifest.json') ? overrides?.recoveredManifest : overrides?.recoveredMetadata,
+  ));
 
   jest.doMock('../../bundleInfo', () => ({
     readBundleInfo,
@@ -48,6 +61,7 @@ const loadUpdateStateModule = (overrides?: {
     deleteBundleInfo,
   }));
   jest.doMock('../../manager/reporting', () => ({
+    getInstalledReportChannel,
     preserveInstalledReportHistory,
     reportInstalledIfReady,
   }));
@@ -58,13 +72,13 @@ const loadUpdateStateModule = (overrides?: {
   jest.doMock('../../manager/rollbackState', () => ({
     isBundleHashFailed,
   }));
-  jest.doMock('../../install/bundleVerification', () => ({
-    verifyBundleDir,
-    readJsonFile,
+  jest.doMock('../../native/ota', () => ({
+    readStagedOtaUpdateNative: getStaged,
+    activateStagedOtaUpdateNative: activateStaged,
   }));
   jest.doMock('../../native/fs', () => ({
     __esModule: true,
-    default: { exists: fsExists },
+    default: { exists: fsExists, readFile },
   }));
   jest.doMock('../../context', () => ({
     platform: overrides?.platform ?? 'android',
@@ -78,13 +92,14 @@ const loadUpdateStateModule = (overrides?: {
       updateBundleInfo,
       writeBundleInfoDurably,
       deleteBundleInfo,
+      getInstalledReportChannel,
       preserveInstalledReportHistory,
       reportInstalledIfReady,
       getDownloadedBundlePathNative,
       restartReactNativeNative,
       isBundleHashFailed,
-      verifyBundleDir,
-      readJsonFile,
+      activateStaged,
+      readFile,
     },
   };
 };
@@ -96,7 +111,7 @@ describe('manager/updateState', () => {
     jest.unmock('../../manager/reporting');
     jest.unmock('../../native/bundleDropNative');
     jest.unmock('../../manager/rollbackState');
-    jest.unmock('../../install/bundleVerification');
+    jest.unmock('../../native/ota');
     jest.unmock('../../native/fs');
     jest.unmock('../../context');
   });
@@ -261,6 +276,7 @@ describe('manager/updateState', () => {
         runtimeVersion: 'stable-runtime',
         version: '2.1.0',
       },
+      recoveredChannel: 'Original stable channel',
       recoveredMetadata: {
         bundleVersion: 21,
         runtimeVersion: 'metadata-runtime',
@@ -280,6 +296,7 @@ describe('manager/updateState', () => {
       currentHash: 'stable-hash',
     })).resolves.toEqual({
       hash: 'stable-hash',
+      channelName: 'Original stable channel',
       bundleVersion: 21,
       version: '2.1.0',
       runtimeVersion: 'stable-runtime',
@@ -290,13 +307,10 @@ describe('manager/updateState', () => {
       installedReportedHashes: ['stable-hash'],
     });
 
-    expect(mocks.verifyBundleDir).toHaveBeenCalledWith(
-      '/bundles/stable-hash',
-      'stable-hash',
-      'android',
-    );
+    expect(mocks.readFile).toHaveBeenCalledWith('/bundles/stable-hash/bundle-manifest.json', 'utf8');
+    expect(mocks.getInstalledReportChannel).toHaveBeenCalledWith('stable-hash');
     expect(mocks.writeBundleInfoDurably).toHaveBeenCalledWith(
-      expect.not.objectContaining({ channelName: 'Failed candidate channel' }),
+      expect.objectContaining({ channelName: 'Original stable channel' }),
     );
   });
 
@@ -318,7 +332,7 @@ describe('manager/updateState', () => {
     });
 
     await expect(module.reconcileAppliedBundleOnLaunch({
-      bundleInfo: { hash: 'failed-hash', pendingApply: true },
+      bundleInfo: { hash: 'failed-hash', pendingApply: true, lastInstalledReportedHash: 'stable-hash' },
       bundlePath: '/bundles/stable-hash/main.jsbundle',
       currentHash: 'stable-hash',
     })).resolves.toEqual({
@@ -329,12 +343,12 @@ describe('manager/updateState', () => {
       platform: 'ios',
       installedAt: expect.any(String),
       pendingApply: false,
-      lastInstalledReportedHash: undefined,
+      lastInstalledReportedHash: 'stable-hash',
       installedReportedHashes: undefined,
     });
     await Promise.resolve();
 
-    expect(mocks.readJsonFile).not.toHaveBeenCalled();
+    expect(mocks.readFile.mock.calls.map(([path]) => path)).toEqual(['/bundles/stable-hash/bundle-manifest.json']);
     expect(mocks.reportInstalledIfReady).toHaveBeenCalledTimes(1);
   });
 
@@ -399,16 +413,12 @@ describe('manager/updateState', () => {
     });
 
     expect(statusSpy).toHaveBeenCalledWith('♻️ Applying downloaded bundle...');
-    expect(mocks.updateBundleInfo).toHaveBeenCalledWith(
-      expect.objectContaining({
-        pendingApply: false,
-        installedAt: expect.any(String),
-      })
-    );
+    expect(mocks.activateStaged).toHaveBeenCalledWith('hash-2');
+    expect(mocks.updateBundleInfo).not.toHaveBeenCalled();
     expect(mocks.reportInstalledIfReady).not.toHaveBeenCalled();
     expect(onApplyStart).toHaveBeenCalledTimes(1);
     expect(onApplyStart.mock.invocationCallOrder[0]).toBeLessThan(
-      mocks.updateBundleInfo.mock.invocationCallOrder[0],
+      mocks.activateStaged.mock.invocationCallOrder[0],
     );
     expect(beforeRestartSpy).toHaveBeenCalledTimes(1);
     expect(beforeRestartSpy.mock.invocationCallOrder[0]).toBeLessThan(
@@ -417,18 +427,18 @@ describe('manager/updateState', () => {
     expect(mocks.restartReactNativeNative).toHaveBeenCalledTimes(1);
   });
 
-  it('applies when bundle info is missing without reporting during apply', async () => {
+  it('requires a staged native record when bundle info is missing', async () => {
     const { module, mocks } = loadUpdateStateModule({
       bundlePath: '/bundles/hash-null/main.jsbundle',
       bundleInfo: null,
     });
 
     await expect(module.applyUpdate()).resolves.toEqual({
-      status: 'applied',
+      status: 'noBundle',
     });
 
     expect(mocks.reportInstalledIfReady).not.toHaveBeenCalled();
-    expect(mocks.restartReactNativeNative).toHaveBeenCalledTimes(1);
+    expect(mocks.restartReactNativeNative).not.toHaveBeenCalled();
   });
 
   it('does not report installed during apply because restart reconciliation owns it', async () => {
@@ -446,11 +456,8 @@ describe('manager/updateState', () => {
       status: 'applied',
     });
 
-    expect(mocks.updateBundleInfo).toHaveBeenCalledWith(
-      expect.objectContaining({
-        pendingApply: false,
-      })
-    );
+    expect(mocks.activateStaged).toHaveBeenCalledWith('hash-3');
+    expect(mocks.updateBundleInfo).not.toHaveBeenCalled();
     expect(mocks.restartReactNativeNative).toHaveBeenCalledTimes(1);
     expect(mocks.reportInstalledIfReady).not.toHaveBeenCalled();
     expect(consoleSpy).not.toHaveBeenCalled();
@@ -484,7 +491,7 @@ describe('manager/updateState', () => {
         hash: 'hash-4',
         pendingApply: true,
       },
-      updateBundleInfoError: new Error('disk full'),
+      activationError: new Error('disk full'),
     });
 
     await expect(module.applyUpdate()).rejects.toEqual(

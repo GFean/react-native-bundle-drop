@@ -1,4 +1,5 @@
 import { getDownloadedBundlePathNative, restartReactNativeNative } from '../native/bundleDropNative';
+import { activateStagedOtaUpdateNative, readStagedOtaUpdateNative } from '../native/ota';
 import {
   BundleInfo,
   deleteBundleInfo,
@@ -8,8 +9,8 @@ import {
 } from '../bundleInfo';
 import RNFS from '../native/fs';
 import { platform } from '../context';
-import { readJsonFile, verifyBundleDir } from '../install/bundleVerification';
-import { preserveInstalledReportHistory, reportInstalledIfReady } from './reporting';
+import { BUNDLE_MANIFEST, type BundleManifest } from '../manifest/bundleManifest';
+import { getInstalledReportChannel, preserveInstalledReportHistory, reportInstalledIfReady } from './reporting';
 import { BundleDropError } from '../errors';
 import { isBundleHashFailed } from './rollbackState';
 
@@ -41,12 +42,15 @@ async function readRecoveredBundleInfo(
   previousInfo: BundleInfo | null,
 ): Promise<BundleInfo> {
   const bundleDir = bundlePath.slice(0, bundlePath.lastIndexOf('/'));
-  const manifest = await verifyBundleDir(bundleDir, hash, platform);
+  const manifestPath = `${bundleDir}/${BUNDLE_MANIFEST}`;
+  const manifest: BundleManifest | null = await RNFS.exists(manifestPath)
+    ? JSON.parse(await RNFS.readFile(manifestPath, 'utf8'))
+    : null;
   const metadataPath = `${bundleDir}/${
     platform === 'android' ? 'metadata-android.json' : 'metadata-ios.json'
   }`;
-  const metadata = await RNFS.exists(metadataPath)
-    ? await readJsonFile<Record<string, unknown>>(metadataPath)
+  const metadata: Record<string, unknown> | null = await RNFS.exists(metadataPath)
+    ? JSON.parse(await RNFS.readFile(metadataPath, 'utf8'))
     : null;
   const bundleVersion = typeof metadata?.bundleVersion === 'number'
     ? metadata.bundleVersion
@@ -55,10 +59,12 @@ async function readRecoveredBundleInfo(
   const metadataRuntimeVersion = typeof metadata?.runtimeVersion === 'string'
     ? metadata.runtimeVersion
     : undefined;
-  const alreadyReported = previousInfo?.installedReportedHashes?.includes(hash) === true;
+  const alreadyReported = previousInfo?.lastInstalledReportedHash === hash ||
+    previousInfo?.installedReportedHashes?.includes(hash) === true;
 
   return {
     hash,
+    channelName: await getInstalledReportChannel(hash),
     bundleVersion,
     version: manifest?.version ?? metadataVersion,
     runtimeVersion: manifest?.runtimeVersion ?? metadataRuntimeVersion,
@@ -124,31 +130,30 @@ export const applyUpdate = async (
   onApplyStart?: () => void,
 ): Promise<ApplyUpdateResult> => {
   try {
-    const info = await readBundleInfo();
-    const path = await getDownloadedBundlePathNative();
-
-    if (!path) {
+    const staged = await readStagedOtaUpdateNative();
+    const hash = staged?.info.hash;
+    if (!hash) {
+      const state = await getUpdateState();
+      if (state.hasBundle && state.info?.pendingApply === false) {
+        onStatusUpdate?.('ℹ️ Bundle already applied');
+        return { status: 'alreadyApplied' };
+      }
       onStatusUpdate?.('⚠️ No downloaded bundle to apply');
       return { status: 'noBundle' };
     }
 
-    if (info?.pendingApply === false) {
-      onStatusUpdate?.('ℹ️ Bundle already applied');
-      return { status: 'alreadyApplied' };
-    }
-
-    if (await isBundleHashFailed(info?.hash)) {
+    if (await isBundleHashFailed(hash)) {
       onStatusUpdate?.('⚠️ Update previously failed on this device');
       return {
         status: 'blocked',
         reason: 'BUNDLE_PREVIOUSLY_FAILED',
-        skippedHash: info?.hash,
+        skippedHash: hash,
       };
     }
 
     onApplyStart?.();
     onStatusUpdate?.('♻️ Applying downloaded bundle...');
-    await updateBundleInfo({ pendingApply: false, installedAt: new Date().toISOString() });
+    if (!await activateStagedOtaUpdateNative(hash)) return { status: 'noBundle' };
 
     onBeforeRestart?.();
     restartReactNativeNative();

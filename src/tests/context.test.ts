@@ -45,14 +45,15 @@ describe('context', () => {
     });
     expect(context.runtimeVersion).toBe(value ?? undefined);
   });
-  it('requires native capability for a release fingerprint pointer', () => {
+  it('leaves a release fingerprint pointer unresolved until a matching rebuild', () => {
     const before = (global as any).__DEV__;
     (global as any).__DEV__ = false;
     try {
-      expect(() => loadContextModule(({ bundleDropConfig, NativeModules }) => {
+      const context = loadContextModule(({ bundleDropConfig, NativeModules }) => {
         delete NativeModules.BundleDrop.nativeRuntimeVersion;
         bundleDropConfig.runtimeVersion = { ios: { source: 'native' }, android: { source: 'native' } };
-      })).toThrow('requires a new native binary');
+      });
+      expect(context.runtimeVersion).toBeUndefined();
     } finally { (global as any).__DEV__ = before; }
   });
   it('permits a development pointer while rebuilding the binary', () => {
@@ -205,8 +206,8 @@ describe('context', () => {
     expect(context.runtimeVersion).toBe('7.8.9');
   });
 
-  it('fails closed when an app-derived policy has no Expo native identity', () => {
-    expect(() => loadContextModule(({ Platform, bundleDropConfig, NativeModules }) => {
+  it('leaves app-derived identity unresolved without the Expo adapter', () => {
+    const context = loadContextModule(({ Platform, bundleDropConfig, NativeModules }) => {
       Platform.OS = 'ios';
       delete NativeModules.BundleDropExpoIdentity;
       Object.assign(bundleDropConfig, {
@@ -218,7 +219,8 @@ describe('context', () => {
           android: 'android-runtime',
         },
       });
-    })).toThrow('could not read the Expo native build version');
+    });
+    expect(context.runtimeVersion).toBeUndefined();
   });
 
   it('leaves native-derived identity unresolved in an Expo development runtime without the adapter', () => {

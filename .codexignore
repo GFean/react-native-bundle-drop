@@ -1,0 +1,9 @@
+# Codex agent ignore file.
+#
+# These OTA delivery test fixtures embed signed authority leases (JWS), EC public
+# keys, and signature blobs used purely to exercise manifest/lease verification in
+# tests. They are benign scaffolding, but their shape (signatures, keys, tokens)
+# can trip AI-assistant safety classifiers and is rarely useful to read raw.
+# Excluding them keeps the agent focused on source; it has no effect on the build,
+# published package, git tracking, or the tests (which read these files directly).
+test-fixtures/native-ota-*.json

@@ -51,7 +51,7 @@ Review the setup plan before applying it. The CLI detects Expo or bare React Nat
 
 ### 3. Initialize the SDK and build a release
 
-Call `BundleDrop.init()` once near the app entry point. Put it before root registration in bare React Native or at module scope in the Expo Router root layout.
+Set `channel` in `bundle.drop.config.js`, then call `BundleDrop.init()` once near the app entry point. Put it before root registration in bare React Native or at module scope in the Expo Router root layout. An explicit `channelName` in `init()` sets the channel for that JS session.
 
 ```tsx
 import { BundleDrop } from '@gfean/react-native-bundle-drop';
@@ -59,12 +59,11 @@ import { BundleDrop } from '@gfean/react-native-bundle-drop';
 BundleDrop.init({
   enabled: !__DEV__,
   environment: __DEV__ ? 'development' : 'production',
-  channelName: 'develop',
   policy: 'on-next-launch',
 });
 ```
 
-Build and install a Release binary with the Bundle Drop integration before testing OTA delivery. Use your usual native Release build or EAS Build profile. Expo Go, Debug builds, and development clients use their development JavaScript source. [Expo setup and build guide](https://bundledrop.app/docs/expo)
+Build and install a Release binary with the matching Bundle Drop native SDK before testing OTA delivery. Use your usual native Release build or EAS Build profile. Expo Go, Debug builds, and development clients use their development JavaScript source. [Expo setup and build guide](https://bundledrop.app/docs/expo)
 
 ### 4. Upload your first OTA update
 
@@ -103,6 +102,23 @@ Use the same channel and runtime as the installed Release binary. The CLI prints
 | `immediate` | Download, apply, and reload as soon as a new compatible update is ready. |
 
 Use `checkOnly` to limit ordinary startup activity to a check. Under the manual policy, a normal `downloadUpdate()` stages the bundle and `applyUpdate()` activates it. Confirmed revocations can trigger native safety recovery. [Update policies](https://bundledrop.app/docs/update-policies) · [Runtime APIs](https://bundledrop.app/docs/runtime-apis)
+
+### Check before React Native starts (beta)
+
+The default startup wait is zero. The app starts normally, then the JS policy uses the native OTA pipeline. To give native code time to select a verified OTA as the first bundle, add these fields to `bundle.drop.config.js` and rebuild your Release app.
+
+```js
+channel: 'develop',
+startup: {
+  waitMs: 1500,
+  environment: 'production',
+  policy: 'on-next-launch',
+},
+```
+
+Both automatic policies can start a verified bundle when it is ready within the wait. When the wait expires, the app starts with its eligible local bundle. A download that finishes afterward stages for the next cold launch. Use `startup.checkOnly: true` to check without staging a routine update. Use `startup.enabled: false` to disable pre-JS checks from the first launch.
+
+Call `await BundleDrop.setStartupChannelOverride('beta')` to choose a channel for subsequent launches. Pass `null` to clear the saved override and resume the configured native channel, policy, and startup wait on the next cold launch. With no saved override, `null` leaves startup unchanged. An explicit `init()` channel that differs from the launch channel still suspends future pre-JS checks until the app saves a channel. Use `BundleDrop.setChannel()` to switch only the current JS session. Existing configs with only `defaultChannel` continue to provide a JS default. Set `channel` to authorize native checks before JS. [Native setup for custom hosts](docs/native-startup-setup.md)
 
 ### Show an update overlay
 

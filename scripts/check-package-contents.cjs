@@ -8,50 +8,30 @@ const path = require('path');
 const projectRoot = process.cwd();
 const { checkCliIsolation } = require('./check-cli-isolation.cjs');
 const { checkFingerprintPackageFiles } = require('./check-fingerprint-package-files.cjs');
+const { checkNativeOtaPackageFiles } = require('./check-native-ota-package-files.cjs');
 checkCliIsolation(projectRoot, [
   'lib/index.js', 'lib/bootstrap.js', 'lib/index.d.ts', 'lib/metro.js', 'lib/metro.d.ts', 'app.plugin.js',
   'src/index.tsx', 'src/bootstrap.ts', 'src/metro.ts',
 ]);
-const npmCache = path.join(os.tmpdir(), 'bundle-drop-npm-pack-cache');
-
-const pack = spawnSync('npm', ['pack', '--dry-run', '--json', '--ignore-scripts'], {
-  cwd: projectRoot,
-  encoding: 'utf8',
-  env: {
-    ...process.env,
-    npm_config_cache: npmCache,
-    npm_config_ignore_scripts: 'true',
-  },
-});
-
-if (pack.error) {
-  console.error(pack.error.message);
-  process.exit(1);
-}
-
-if (pack.status !== 0) {
-  process.stdout.write(pack.stdout || '');
-  process.stderr.write(pack.stderr || '');
-  process.exit(pack.status ?? 1);
-}
-
+const { buildPackage } = require('./build-package.cjs');
+const packageDirectory = fs.mkdtempSync(path.join(os.tmpdir(), 'bundle-drop-package-check-'));
 let packResult;
 try {
-  const jsonStart = pack.stdout.indexOf('[');
-  const jsonEnd = pack.stdout.lastIndexOf(']');
-  if (jsonStart < 0 || jsonEnd < jsonStart) {
-    throw new Error('npm pack did not print a JSON array.');
-  }
-  packResult = JSON.parse(pack.stdout.slice(jsonStart, jsonEnd + 1))[0];
-} catch (error) {
-  console.error('Failed to parse npm pack --dry-run output.');
-  console.error(error instanceof Error ? error.message : String(error));
-  process.exit(1);
+  packResult = buildPackage(packageDirectory);
+  const inspection = spawnSync(process.execPath, [
+    path.join(__dirname, 'inspect-package-tarball.cjs'),
+    path.join(packageDirectory, packResult.filename),
+  ], { stdio: 'inherit' });
+  if (inspection.error) throw inspection.error;
+  if (inspection.status !== 0) throw new Error('The built tarball failed inspection.');
+} finally {
+  fs.rmSync(packageDirectory, { recursive: true, force: true });
 }
 
 const packedEntries = packResult.files || [];
 const packedFiles = new Map(packedEntries.map(file => [file.path, file]));
 checkFingerprintPackageFiles(packedFiles.keys());
+checkNativeOtaPackageFiles(packedFiles.keys());
 
 const blockedPathPatterns = [
   /(^|\/)\.DS_Store$/,
@@ -62,6 +42,7 @@ const blockedPathPatterns = [
   /(^|\/)\.husky(\/|$)/,
   /(^|\/)\.npmrc$/,
   /(^|\/)android\/src\/(?:androidTest|test)(\/|$)/,
+  /(^|\/)android\/standalone\.gradle$/,
   /(^|\/)coverage(\/|$)/,
   /(^|\/)evidence(\/|$)/,
   /(^|\/)examples(\/|$)/,
@@ -88,6 +69,7 @@ if (blockedFiles.length > 0) {
 
 const requiredFiles = [
   'docs/native-fingerprint.md',
+  'docs/native-startup-setup.md',
   'README.md',
   'app.plugin.js',
   'BundleDrop.podspec',
@@ -96,23 +78,14 @@ const requiredFiles = [
   'react-native.config.js',
   'android/build.gradle',
   'android/src/main/AndroidManifest.xml',
-  'android/src/main/java/com/bundledrop/BundleDropModule.kt',
-  'android/src/main/java/com/bundledrop/BundleDropStartupRecovery.kt',
-  'ios/BundleDropModule.swift',
-  'ios/BundleDropStartupRecovery.swift',
-  'ios/BundleDropStartupRecoveryAdapter.swift',
   'plugin/index.js',
-  'plugin/xcodeBuildPhase.js',
   'expo/android/build.gradle',
   'expo/android/src/main/AndroidManifest.xml',
   'expo/android/src/main/java/com/bundledrop/expo/BundleDropExpoConfiguration.kt',
   'expo/android/src/main/java/com/bundledrop/expo/BundleDropExpoIdentityModule.kt',
   'expo/android/src/main/java/com/bundledrop/expo/BundleDropExpoPackage.kt',
-  'expo/android/src/main/java/com/bundledrop/expo/BundleDropExpoReactNativeHostHandler.kt',
   'expo/bundle-drop-expo-gradle-plugin/build.gradle',
-  'expo/bundle-drop-expo-gradle-plugin/src/main/groovy/com/bundledrop/gradle/BundleDropExpoPlugin.groovy',
   'expo/ios/Sources/BundleDropExpoIdentity.m',
-  'expo/ios/Sources/BundleDropExpoReactDelegateHandler.swift',
   'lib/index.d.ts',
   'lib/index.js',
   'lib/metro.d.ts',
@@ -176,6 +149,7 @@ const expectedScripts = new Set([
   'test',
   'typecheck',
   'test:cli:compat',
+  'test:types:consumer',
   'test:coverage',
   'coverage:check',
   'coverage:gate',
@@ -184,6 +158,7 @@ const expectedScripts = new Set([
   'test:ios',
   'test:expo:plugin',
   'package:check',
+  'package:build',
   'audit:production',
   'codeql:local:fast',
   'codeql:local:full',
@@ -238,43 +213,8 @@ if (metadataErrors.length > 0) {
   process.exit(1);
 }
 
-const blockedContentPatterns = [
-  { label: 'staging hostname', pattern: /api-staging\.bundledrop\.app/i },
-  { label: 'macOS absolute user path', pattern: /\/Users\/[^/\s]+\// },
-  { label: 'Linux absolute home path', pattern: /\/home\/[^/\s]+\// },
-  { label: 'Windows absolute user path', pattern: /[A-Z]:\\Users\\[^\\\s]+\\/i },
-  { label: 'private key', pattern: /-----BEGIN (?:EC |OPENSSH |RSA )?PRIVATE KEY-----/ },
-  { label: 'npm authentication token', pattern: /(?:npm_[A-Za-z0-9]{20,}|_authToken\s*=)/ },
-  { label: 'GitHub authentication token', pattern: /gh[pousr]_[A-Za-z0-9]{20,}/ },
-  { label: 'AWS access key', pattern: /AKIA[0-9A-Z]{16}/ },
-  { label: 'Google API key', pattern: /AIza[0-9A-Za-z_-]{35}/ },
-  { label: 'restricted npm access', pattern: /(?:access["']?\s*:\s*["']restricted|--access[= ]restricted)/i },
-  { label: 'internal harness reference', pattern: /(?:\.harness\/|scripts\/harness\/|harness:)/i },
-  { label: 'internal certification reference', pattern: /(?:EXPO_PRELAUNCH|live-backend-smoke|install-restricted-package|prepare-eas-certification|build-and-publish|yalc publish)/i },
-  { label: 'legacy CLI marketing line', pattern: /A blazing-fast OTA delivery system for React Native by GFean\./i },
-];
-
-const contentLeaks = [];
-for (const filePath of packedFiles.keys()) {
-  const absolutePath = path.join(projectRoot, filePath);
-  const contents = fs.readFileSync(absolutePath);
-  if (contents.includes(0)) {
-    continue;
-  }
-
-  let text = contents.toString('utf8');
-  if (filePath === 'lib/CLI/scripts/upload-cli.js') {
-    // The CLI links exact staging API uploads to the public staging dashboard.
-    // Allow only this one known URL; other staging references remain blocked.
-    text = text.replace('https://api-staging.bundledrop.app', '');
-  }
-  for (const { label, pattern } of blockedContentPatterns) {
-    if (pattern.test(text)) {
-      contentLeaks.push(`${filePath}: ${label}`);
-    }
-  }
-}
-
+const { findPackageContentLeaks } = require('./check-package-content-leaks.cjs');
+const contentLeaks = findPackageContentLeaks(projectRoot, packedFiles.keys());
 if (contentLeaks.length > 0) {
   console.error('Blocked content would be published:');
   contentLeaks.forEach(leak => console.error(`  ${leak}`));

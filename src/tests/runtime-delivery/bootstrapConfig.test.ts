@@ -70,6 +70,47 @@ describe('runtime-delivery/bootstrapConfig', () => {
     ]);
   });
 
+  it('carries only a valid private targeting channel through the project trust lock', () => {
+    const enrolled = createRuntimeDeliveryBootstrapLockfile({
+      identity,
+      runtimeDelivery: { ...runtimeDelivery, edgeAuthorizationChannel: 'canary', edgeAuthorizationOrigin: 'https://worker.example.com' },
+    });
+    const trust = parseRuntimeDeliveryBootstrapLockfile(enrolled, identity).runtimeDelivery;
+    expect(trust.edgeAuthorizationChannel).toBe('canary');
+    expect(trust).not.toHaveProperty('edgeAuthorizationOrigin');
+    for (const channel of [1, '', ' canary', 'can\nary', 'a'.repeat(129)]) {
+      const lock = createRuntimeDeliveryBootstrapLockfile({
+        identity, runtimeDelivery: { ...runtimeDelivery, edgeAuthorizationChannel: channel },
+      });
+      expect(lock?.runtimeDelivery.edgeAuthorizationChannel).toBeUndefined();
+    }
+  });
+
+  it('opts a built app into direct authorization only for its confirmed HTTPS API origin', async () => {
+    const projectRoot = createTempProjectDir();
+    roots.push(projectRoot);
+    const bootstrap = createRuntimeDeliveryBootstrapLockfile({
+      identity,
+      runtimeDelivery: { ...runtimeDelivery, edgeAuthorizationVersion: 1, directArtifactAuthorizationOrigin: 'https://other.example.com' },
+    })!;
+    expect(bootstrap.runtimeDelivery.directArtifactAuthorizationOrigin).toBeUndefined();
+    await writeRuntimeDeliveryBootstrapLockfile({ projectRoot, bootstrap });
+    const read = () => readRuntimeDeliveryBootstrap({ projectRoot, expectedIdentity: identity })?.runtimeDelivery;
+    const previous = process.env.BUNDLE_DROP_DIRECT_ARTIFACT_AUTHORIZATION_ORIGIN;
+    try {
+      delete process.env.BUNDLE_DROP_DIRECT_ARTIFACT_AUTHORIZATION_ORIGIN;
+      expect(read()?.directArtifactAuthorizationOrigin).toBeUndefined();
+      process.env.BUNDLE_DROP_DIRECT_ARTIFACT_AUTHORIZATION_ORIGIN = 'https://other.example.com';
+      expect(read()?.directArtifactAuthorizationOrigin).toBeUndefined();
+      process.env.BUNDLE_DROP_DIRECT_ARTIFACT_AUTHORIZATION_ORIGIN = 'https://api.example.com';
+      expect(read()?.directArtifactAuthorizationOrigin).toBe('https://api.example.com');
+      expect(fs.readJsonSync(path.join(projectRoot, RUNTIME_DELIVERY_BOOTSTRAP_PATH))).toEqual(bootstrap);
+    } finally {
+      if (previous === undefined) delete process.env.BUNDLE_DROP_DIRECT_ARTIFACT_AUTHORIZATION_ORIGIN;
+      else process.env.BUNDLE_DROP_DIRECT_ARTIFACT_AUTHORIZATION_ORIGIN = previous;
+    }
+  });
+
   it('keeps the bootstrap committed while ignoring the rest of its generated directory', async () => {
     const projectRoot = createTempProjectDir();
     roots.push(projectRoot);

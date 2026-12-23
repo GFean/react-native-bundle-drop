@@ -13,7 +13,7 @@ describe('Expo native target isolation', () => {
     const expoPodspec = readPackageFile('BundleDropExpo.podspec');
     const expoAndroidBuild = readPackageFile('expo/android/build.gradle');
 
-    expect(packageManifest.nativeVersion).toBe('0.6.4');
+    expect(packageManifest.nativeVersion).toBe('0.6.6');
     expect(barePodspec).toContain('native_version = package["nativeVersion"] || package["version"]');
     expect(expoPodspec).toContain('native_version = package["nativeVersion"] || package["version"]');
     expect(expoAndroidBuild).toContain(
@@ -42,7 +42,9 @@ describe('Expo native target isolation', () => {
     expect(barePodspec).toContain('"--platform", "ios"');
     expect(barePodspec).toContain('"bundle-drop-build-identity.json"');
     expect(barePodspec).toContain('"runtime-identity"');
-    expect(barePodspec).toContain('s.resources = native_runtime_identity[:resource_path]');
+    expect(barePodspec).toContain('native_runtime_identity[:resource_path]');
+    expect(barePodspec).toContain('native_runtime_identity[:startup_resource_path]');
+    expect(barePodspec).toContain('"bundle-drop-startup-config.json"');
     expect(barePodspec).toContain('s.script_phase = {');
     expect(barePodspec).toContain(':execution_position => :before_compile');
     expect(barePodspec).toContain('Regenerate Bundle Drop runtime identity');
@@ -55,6 +57,7 @@ describe('Expo native target isolation', () => {
     expect(bareAndroidBuild).toContain('BundleDropNativeIdentityCommandExecutor');
     expect(bareAndroidBuild).toContain('generateBundleDropNativeRuntimeIdentity');
     expect(bareAndroidBuild).toContain('bundle-drop/build-identity.json');
+    expect(bareAndroidBuild).toContain('bundle-drop/startup-config.json');
     expect(bareAndroidBuild).toContain('android.sourceSets.main.assets.srcDir');
     expect(bareAndroidBuild).toContain('rootProject.findProject(":bundledrop-expo") == null');
     expect(bareAndroidBuild).toContain('abstract ExecOperations getExecOperations()');

@@ -2,8 +2,11 @@
 
 const crypto = require('crypto');
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
 const { spawnSync } = require('child_process');
+const { isDeepStrictEqual } = require('node:util');
+const { consumerPackageMetadata } = require('./consumer-package-metadata.cjs');
 
 function fail(message) {
   console.error(`Package tarball inspection failed: ${message}`);
@@ -55,6 +58,7 @@ if (duplicateEntries.length > 0) {
 const unsafeEntries = entries.filter(entry => {
   const normalizedEntry = entry.replaceAll('\\', '/');
   return (
+    entry !== normalizedEntry ||
     normalizedEntry.startsWith('/') ||
     !normalizedEntry.startsWith('package/') ||
     normalizedEntry.split('/').includes('..')
@@ -70,6 +74,7 @@ const blockedPathPatterns = [
   /(^|\/)\.npmrc$/,
   /(^|\/)\.release-artifacts(\/|$)/,
   /(^|\/)coverage(\/|$)/,
+  /(^|\/)android\/standalone\.gradle$/,
   /(^|\/)ios-tests(\/|$)/,
   /(^|\/)src\/tests(\/|$)/,
   /\.(?:jks|key|keystore|mobileprovision|p12|pem|tgz)$/,
@@ -89,6 +94,20 @@ if (specialEntries.length > 0) {
   fail('the archive contains symbolic links or other special entries.');
 }
 
+const { findPackageContentLeaks } = require('./check-package-content-leaks.cjs');
+const unpacked = fs.mkdtempSync(path.join(os.tmpdir(), 'bundle-drop-inspect-'));
+let leaks;
+try {
+  runTar(['-xzf', artifactPath, '-C', unpacked]);
+  const files = entries.filter(entry => !fs.statSync(path.join(unpacked, entry)).isDirectory());
+  leaks = findPackageContentLeaks(unpacked, files);
+} finally {
+  fs.rmSync(unpacked, { recursive: true, force: true });
+}
+if (leaks.length > 0) {
+  fail(`blocked content is present: ${leaks.join(', ')}`);
+}
+
 const packageJsonContents = runTar(
   ['-xOzf', artifactPath, 'package/package.json'],
   'utf8',
@@ -101,9 +120,22 @@ try {
   fail(`package/package.json is invalid: ${error.message}`);
 }
 
+const expectedMetadata = consumerPackageMetadata(require('../package.json'));
+if (!isDeepStrictEqual(packageJson, expectedMetadata)) {
+  fail('package.json must match the consumer metadata derived from the repository manifest.');
+}
+
+const executableCli = verboseEntries.find(line => line.endsWith(' package/lib/CLI/cli.js'));
+if (!executableCli || executableCli[3] !== 'x') {
+  fail('the bundle-drop CLI must be executable in the npm package.');
+}
+
 const { checkFingerprintPackageFiles } = require('./check-fingerprint-package-files.cjs');
+const { checkNativeOtaPackageFiles } = require('./check-native-ota-package-files.cjs');
 try {
-  checkFingerprintPackageFiles(entries.map(entry => entry.slice('package/'.length)));
+  const packageFiles = entries.map(entry => entry.slice('package/'.length));
+  checkFingerprintPackageFiles(packageFiles);
+  checkNativeOtaPackageFiles(packageFiles);
 } catch (error) {
   fail(error.message);
 }

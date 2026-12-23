@@ -58,22 +58,16 @@ const defaultUploadDependencies = (): UploadDependencies => ({
 });
 
 const MAX_RELEASE_NOTES_LENGTH = 2000;
-const STAGING_SERVER_URL = 'https://api-staging.bundledrop.app';
 
 const dashboardProjectUrl = (
   serverUrl: string,
   orgSlug: string,
   projectSlug: string,
 ): string | null => {
-  const projectPath = `/organizations/${encodeURIComponent(orgSlug)}/projects/${encodeURIComponent(projectSlug)}`;
-  const normalizedServerUrl = normalizeServerUrl(serverUrl);
-  if (normalizedServerUrl === DEFAULT_SERVER_URL) {
-    return `https://developer.bundledrop.app${projectPath}`;
+  if (normalizeServerUrl(serverUrl) !== DEFAULT_SERVER_URL) {
+    return null;
   }
-  if (normalizedServerUrl === STAGING_SERVER_URL) {
-    return `https://develop.bundle-drop-web.pages.dev${projectPath}`;
-  }
-  return null;
+  return `https://developer.bundledrop.app/organizations/${encodeURIComponent(orgSlug)}/projects/${encodeURIComponent(projectSlug)}`;
 };
 
 const elapsedMs = (startMs: number, endMs: number): number => Math.round(endMs - startMs);

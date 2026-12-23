@@ -1,16 +1,21 @@
-import { reportInstalledIfReady, reportLocalRollback } from '../../manager/reporting';
-import { setMockConfig } from '../mocks/context';
-import { mockReportInstalled, mockReportLocalRollback } from '../mocks/api/clientApi';
-import { mockGetDownloadedBundlePathNative } from '../mocks/native/bundleDropNative';
-import { mockWriteFile, readMockJson, setMockFile } from '../mocks/native/fs';
-import { initializeBundleDropRuntime, resetBundleDropRuntimeForTests } from '../../runtime/initState';
-import { readBundleInfo } from '../../bundleInfo';
-import { reconcileAppliedBundleOnLaunch } from '../../manager/updateState';
+import * as mockContext from '../mocks/context';
+import * as mockApi from '../mocks/api/clientApi';
+import * as mockNative from '../mocks/native/bundleDropNative';
+import * as mockFs from '../mocks/native/fs';
 
-jest.mock('../../context', () => require('../mocks/context'));
-jest.mock('../../native/fs', () => require('../mocks/native/fs'));
-jest.mock('../../api/clientApi', () => require('../mocks/api/clientApi'));
-jest.mock('../../native/bundleDropNative', () => require('../mocks/native/bundleDropNative'));
+jest.mock('../../context', () => mockContext);
+jest.mock('../../native/fs', () => mockFs);
+jest.mock('../../api/clientApi', () => mockApi);
+jest.mock('../../native/bundleDropNative', () => mockNative);
+jest.mock('../../fs/installId', () => ({
+  getOrCreateInstallId: async () =>
+    mockFs.getMockFile('/mock/doc/bundle-drop/install-id.txt')?.trim() || 'new-install',
+}));
+
+const { setMockConfig } = mockContext;
+const { mockReportInstalled, mockReportLocalRollback } = mockApi;
+const { mockGetDownloadedBundlePathNative } = mockNative;
+const { mockReadFile, mockWriteFile, readMockJson, setMockFile } = mockFs;
 
 const BUNDLE_INFO_PATH = '/mock/doc/bundle-info.json';
 const INSTALL_ID_PATH = '/mock/doc/bundle-drop/install-id.txt';
@@ -18,13 +23,23 @@ const USER_PROPERTIES_PATH = '/mock/doc/bundle-drop/user-properties.json';
 const HISTORY_PATH = '/mock/doc/bundle-drop/installed-report-history.json';
 
 describe('manager/reporting', () => {
+  let reportInstalledIfReady: typeof import('../../manager/reporting')['reportInstalledIfReady'];
+  let reportLocalRollback: typeof import('../../manager/reporting')['reportLocalRollback'];
+  let initializeBundleDropRuntime: typeof import('../../runtime/initState')['initializeBundleDropRuntime'];
+  let readBundleInfo: typeof import('../../bundleInfo')['readBundleInfo'];
+  let reconcileAppliedBundleOnLaunch: typeof import('../../manager/updateState')['reconcileAppliedBundleOnLaunch'];
   beforeEach(() => {
-    resetBundleDropRuntimeForTests();
+    jest.isolateModules(() => {
+      ({ reportInstalledIfReady, reportLocalRollback } = require('../../manager/reporting'));
+      ({ initializeBundleDropRuntime } = require('../../runtime/initState'));
+      ({ readBundleInfo } = require('../../bundleInfo'));
+      ({ reconcileAppliedBundleOnLaunch } = require('../../manager/updateState'));
+    });
   });
 
   it('keeps install-report history across embedded recovery and a later explicit reinstall', async () => {
     setMockFile(INSTALL_ID_PATH, 'same-install');
-    setMockFile(BUNDLE_INFO_PATH, JSON.stringify({ hash: 'reinstalled', pendingApply: false }));
+    setMockFile(BUNDLE_INFO_PATH, JSON.stringify({ hash: 'reinstalled', channelName: 'General', pendingApply: false }));
     mockReportInstalled.mockResolvedValue({ data: undefined } as never);
     await reportInstalledIfReady({ hasBundle: true, info: await readBundleInfo() });
 
@@ -50,7 +65,7 @@ describe('manager/reporting', () => {
 
   it('preserves a completed report when embedded recovery deletes metadata during the HTTP request', async () => {
     setMockFile(INSTALL_ID_PATH, 'install-race');
-    setMockFile(BUNDLE_INFO_PATH, JSON.stringify({ hash: 'race-target' }));
+    setMockFile(BUNDLE_INFO_PATH, JSON.stringify({ hash: 'race-target', channelName: 'General' }));
     mockReportInstalled.mockImplementationOnce(async () => {
       await reconcileAppliedBundleOnLaunch({ bundlePath: null });
       return { data: undefined } as never;
@@ -65,7 +80,7 @@ describe('manager/reporting', () => {
     setMockFile(INSTALL_ID_PATH, 'parallel-install');
     mockReportInstalled.mockResolvedValue({ data: undefined } as never);
     await Promise.all(['a', 'b'].map(hash =>
-      reportInstalledIfReady({ hasBundle: true, info: { hash } }),
+      reportInstalledIfReady({ hasBundle: true, info: { hash, channelName: 'General' } }),
     ));
     expect(readMockJson(HISTORY_PATH)).toEqual(expect.objectContaining({ hashes: ['a', 'b'] }));
     await Promise.all(['a', 'b'].map(hash =>
@@ -78,7 +93,7 @@ describe('manager/reporting', () => {
     setMockFile(INSTALL_ID_PATH, 'retry-install');
     const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
     mockReportInstalled.mockRejectedValueOnce(new Error('offline'));
-    await reportInstalledIfReady({ hasBundle: true, info: { hash: 'retry' } });
+    await reportInstalledIfReady({ hasBundle: true, info: { hash: 'retry', channelName: 'General' } });
     expect(readMockJson(HISTORY_PATH)).toEqual(expect.objectContaining({ hashes: [] }));
     mockReportInstalled.mockResolvedValue({ data: undefined } as never);
     await reportInstalledIfReady({ hasBundle: true, info: { hash: 'retry' } });
@@ -103,10 +118,10 @@ describe('manager/reporting', () => {
     setMockFile(INSTALL_ID_PATH, 'write-retry');
     mockWriteFile.mockRejectedValueOnce(new Error('disk full'));
     const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
-    await reportInstalledIfReady({ hasBundle: true, info: { hash: 'write-retry' } });
+    await reportInstalledIfReady({ hasBundle: true, info: { hash: 'write-retry', channelName: 'General' } });
     expect(mockReportInstalled).not.toHaveBeenCalled();
     mockReportInstalled.mockResolvedValue({ data: undefined } as never);
-    await reportInstalledIfReady({ hasBundle: true, info: { hash: 'write-retry' } });
+    await reportInstalledIfReady({ hasBundle: true, info: { hash: 'write-retry', channelName: 'General' } });
     expect(mockReportInstalled).toHaveBeenCalledTimes(1);
     warn.mockRestore();
   });
@@ -139,6 +154,77 @@ describe('manager/reporting', () => {
     });
 
     expect(mockReportInstalled).not.toHaveBeenCalled();
+  });
+
+  it('captures a channel before attempting an offline report and restores it for the recovered hash', async () => {
+    const hash = 'a'.repeat(64);
+    const failedHash = 'b'.repeat(64);
+    const bundlePath = `/mock/doc/bundle-drop/bundles/${hash}/main.jsbundle`;
+    const info = { hash, channelName: 'Healthy original channel' };
+    setMockFile(INSTALL_ID_PATH, 'recovery-install');
+    mockReportInstalled.mockImplementationOnce(async () => {
+      expect(readMockJson(HISTORY_PATH)).toMatchObject({ hashes: [], channels: [info] });
+      throw new Error('offline');
+    });
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      await reportInstalledIfReady({ hasBundle: true, info });
+      expect(mockReportInstalled).toHaveBeenCalledTimes(1);
+      expect(readMockJson(HISTORY_PATH)).toMatchObject({ hashes: [], channels: [info] });
+      initializeBundleDropRuntime({ environment: 'production', channelName: 'Current session' });
+      const failedInfo = { hash: failedHash, channelName: 'Failed channel' };
+      setMockFile(BUNDLE_INFO_PATH, JSON.stringify(failedInfo));
+      mockReportInstalled.mockResolvedValue({ data: undefined } as never);
+
+      const recovered = await reconcileAppliedBundleOnLaunch({ currentHash: hash, bundlePath });
+      expect(recovered).toMatchObject(info);
+      expect(await readBundleInfo()).toMatchObject(info);
+      await new Promise<void>(resolve => setImmediate(resolve));
+      expect(mockReportInstalled).toHaveBeenCalledTimes(2);
+      expect(mockReportInstalled).toHaveBeenLastCalledWith('bundle-drop-app', hash, expect.objectContaining({
+        channelName: 'Healthy original channel', installId: 'recovery-install',
+      }));
+      expect(readMockJson(HISTORY_PATH)).toMatchObject({ hashes: [hash], channels: [info] });
+      await reportInstalledIfReady({ hasBundle: true, info: recovered });
+      expect(mockReportInstalled).toHaveBeenCalledTimes(2);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it('records the original channel when a legacy acknowledgement already suppresses the report', async () => {
+    const info = { hash: 'acknowledged', channelName: 'Original' };
+    await reportInstalledIfReady({ hasBundle: true, info: { ...info, lastInstalledReportedHash: info.hash } });
+
+    expect(mockReportInstalled).not.toHaveBeenCalled();
+    expect(readMockJson(HISTORY_PATH)).toMatchObject({ hashes: [info.hash], channels: [info] });
+  });
+
+  it.each([undefined, '   ', 123])('skips unassigned or malformed legacy channel %p', async channelName => {
+    initializeBundleDropRuntime({ environment: 'production', channelName: 'Current session' });
+    setMockFile(BUNDLE_INFO_PATH, JSON.stringify({ hash: 'legacy-hash', channelName }));
+    await reportInstalledIfReady({ hasBundle: true, info: await readBundleInfo() });
+
+    expect(mockReportInstalled).not.toHaveBeenCalled();
+    expect(readMockJson(HISTORY_PATH)).not.toHaveProperty('channels');
+  });
+
+  it('recovers legacy metadata without borrowing the failed channel when attribution cannot be read', async () => {
+    setMockFile(HISTORY_PATH, JSON.stringify({ scope: 'legacy', hashes: [] }));
+    mockReadFile.mockRejectedValueOnce(new Error('storage unavailable'));
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const recovered = await reconcileAppliedBundleOnLaunch({
+        currentHash: 'stable-hash', bundlePath: '/bundles/stable-hash/main.jsbundle',
+        bundleInfo: { hash: 'failed', channelName: 'Failed channel' },
+      });
+      expect(recovered?.channelName).toBeUndefined();
+      expect(warn).toHaveBeenCalledWith('⚠️ Failed to read install-report channel:', expect.any(Error));
+      await new Promise<void>(resolve => setImmediate(resolve));
+      expect(mockReportInstalled).not.toHaveBeenCalled();
+    } finally {
+      warn.mockRestore();
+    }
   });
 
   it('reports the installed bundle with install id and user properties, then marks it as reported', async () => {
@@ -188,12 +274,7 @@ describe('manager/reporting', () => {
         preview: true,
       },
     });
-    expect(readMockJson(BUNDLE_INFO_PATH)).toEqual(
-      expect.objectContaining({
-        lastInstalledReportedHash: 'hash-2',
-        installedReportedHashes: ['hash-old', 'hash-2'],
-      })
-    );
+    expect(readMockJson(HISTORY_PATH)).toMatchObject({ hashes: ['hash-old', 'hash-2'] });
   });
 
   it('dedupes concurrent installed reports for the same bundle hash', async () => {
@@ -228,12 +309,7 @@ describe('manager/reporting', () => {
     await Promise.all([firstReport, secondReport]);
 
     expect(mockReportInstalled).toHaveBeenCalledTimes(1);
-    expect(readMockJson(BUNDLE_INFO_PATH)).toEqual(
-      expect.objectContaining({
-        lastInstalledReportedHash: 'hash-concurrent',
-        installedReportedHashes: ['hash-concurrent'],
-      }),
-    );
+    expect(readMockJson(HISTORY_PATH)).toMatchObject({ hashes: ['hash-concurrent'] });
   });
 
   it('does not overwrite the report marker when active metadata changes during reporting', async () => {
@@ -283,9 +359,9 @@ describe('manager/reporting', () => {
       expect.objectContaining({
         hash: 'hash-previous',
         lastInstalledReportedHash: 'hash-previous',
-        installedReportedHashes: ['hash-candidate'],
       }),
     );
+    expect(readMockJson(HISTORY_PATH)).toMatchObject({ hashes: ['hash-candidate'] });
   });
 
   it('falls back to the runtime version from context and swallows report errors', async () => {

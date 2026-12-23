@@ -1,11 +1,15 @@
 import { config, platform, runtimeVersion } from '../context';
-import { BundleInfo, readBundleInfo, updateBundleInfo } from '../bundleInfo';
+import { BundleInfo, readBundleInfo } from '../bundleInfo';
 import { reportInstalled, reportLocalRollback as postLocalRollbackReport } from '../api/clientApi';
 import { getDownloadedBundlePathNative } from '../native/bundleDropNative';
 import { getOrCreateInstallId } from '../fs/installId';
 import { getCurrentUserProperties } from '../fs/userProperties';
 import { getBundleDropRuntimeConfig } from '../runtime/initState';
-import { MAX_REPORTED_INSTALL_HASHES, mergeInstalledReportHistory } from '../fs/installedReportHistory';
+import {
+  acknowledgeInstalledReport,
+  mergeInstalledReportHistory,
+  readInstalledReportChannel,
+} from '../fs/installedReportHistory';
 
 export type FailedBundleRecord = {
   reason: 'crash_loop';
@@ -18,11 +22,6 @@ export type FailedBundleRecord = {
 
 const installedReportInFlightHashes = new Set<string>();
 
-function appendReportedHash(existing: string[] | undefined, hash: string): string[] {
-  const next = [...(existing || []).filter(value => value !== hash), hash];
-  return next.slice(-MAX_REPORTED_INSTALL_HASHES);
-}
-
 function legacyReportedHashes(info: BundleInfo): string[] {
   return [
     ...(info.installedReportedHashes ?? []),
@@ -33,10 +32,19 @@ function legacyReportedHashes(info: BundleInfo): string[] {
 export async function preserveInstalledReportHistory(info: BundleInfo): Promise<void> {
   try {
     const installId = await getOrCreateInstallId();
-    await mergeInstalledReportHistory(installId, legacyReportedHashes(info));
+    await mergeInstalledReportHistory(installId, { legacyHashes: legacyReportedHashes(info) });
   } catch (e) {
     // Reporting persistence must not prevent authoritative embedded recovery.
     console.warn('⚠️ Failed to preserve install-report history:', e);
+  }
+}
+
+export async function getInstalledReportChannel(hash: string): Promise<string | undefined> {
+  try {
+    return await readInstalledReportChannel(await getOrCreateInstallId(), hash);
+  } catch (e) {
+    console.warn('⚠️ Failed to read install-report channel:', e);
+    return undefined;
   }
 }
 
@@ -54,7 +62,7 @@ export async function reportInstalledIfReady(state?: { hasBundle?: boolean; info
   const info = state?.info ?? current.info;
   const hasBundle = state?.hasBundle ?? current.hasBundle;
 
-  if (!info?.hash) return;
+  if (typeof info?.hash !== 'string' || !info.hash) return;
   if (info.pendingApply) return;
   if (hasBundle === false) return;
   if (installedReportInFlightHashes.has(info.hash)) return;
@@ -62,32 +70,24 @@ export async function reportInstalledIfReady(state?: { hasBundle?: boolean; info
   const reportedHash = info.hash;
   installedReportInFlightHashes.add(reportedHash);
   try {
-    const [installId, userProperties] = await Promise.all([
-      getOrCreateInstallId(),
-      getCurrentUserProperties(),
-    ]);
-    const history = await mergeInstalledReportHistory(installId, legacyReportedHashes(info));
-    if (history.includes(reportedHash)) return;
+    const installId = await getOrCreateInstallId();
+    const history = await mergeInstalledReportHistory(installId, {
+      legacyHashes: legacyReportedHashes(info),
+      installedBundle: { hash: reportedHash, channelName: info.channelName },
+    });
+    const channelName = history.channels?.find(entry => entry.hash === reportedHash)?.channelName;
+    if (!channelName || history.hashes.includes(reportedHash)) return;
+    const userProperties = await getCurrentUserProperties();
     const appEnvironment = getBundleDropRuntimeConfig()?.environment ?? null;
     await reportInstalled(config.project.slug, reportedHash, {
-      channelName: info.channelName,
+      channelName,
       platform: info.platform,
       installId,
       runtimeVersion: info.runtimeVersion ?? runtimeVersion ?? null,
       environment: appEnvironment,
       userProperties: Object.keys(userProperties).length > 0 ? userProperties : undefined,
     });
-    await mergeInstalledReportHistory(installId, [], reportedHash);
-    const latestInfo = await readBundleInfo();
-    if (latestInfo) {
-      const nextInfo: Partial<BundleInfo> = {
-        installedReportedHashes: appendReportedHash(latestInfo.installedReportedHashes, reportedHash),
-      };
-      if (latestInfo.hash === reportedHash) {
-        nextInfo.lastInstalledReportedHash = reportedHash;
-      }
-      await updateBundleInfo(nextInfo);
-    }
+    await acknowledgeInstalledReport(history.scope, reportedHash);
   } catch (e) {
     console.warn('⚠️ Failed to report bundle install:', e?.toString?.() || e);
   } finally {

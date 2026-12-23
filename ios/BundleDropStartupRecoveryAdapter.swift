@@ -15,43 +15,58 @@ enum BundleDropStartupRecoveryAdapter {
   private static var observersInstalled = false
   private static let contentBindings = BundleDropStartupContentBindings()
 
-  static func selectStartupBundle(bundleDropRoot: URL) -> URL? {
+  static func selectStartupBundle(
+    bundleDropRoot: URL, verification: BundleDropStartupVerification? = nil
+  ) -> URL? {
     installReactLifecycleObservers()
-    let selection = controller(bundleDropRoot: bundleDropRoot).selectStartupBundle()
+    let storage = controller(bundleDropRoot: bundleDropRoot)
+    let selection = storage.withStartupVerification(verification) { storage.selectStartupBundle() }
     captureStartupSelection(selection)
     return selection.bundleURL
   }
 
-  static func downloadedBundleURL() -> URL? {
+  static func downloadedBundleURL(verification: BundleDropStartupVerification? = nil) -> URL? {
     guard BundleDropLocatorCore.hasRuntimeIdentityForOta(),
           BundleDropLocatorCore.isOtaEnabled(),
           let root = defaultRoot() else {
       return nil
     }
-    return controller(bundleDropRoot: root).passiveCurrentBundle()
+    let storage = controller(bundleDropRoot: root)
+    return storage.withStartupVerification(verification) { storage.passiveCurrentBundle() }
   }
 
   static func activateCandidate(
     hash: String,
     maxCrashCount: Int,
     healthCheckMode: String,
-    healthyAfterSec: Double
+    healthyAfterSec: Double,
+    verification: BundleDropStartupVerification? = nil
   ) throws -> BundleDropStartupActivationResult {
-    try requireDefaultController().activateCandidate(
-      hash: hash,
-      maxCrashCount: maxCrashCount,
-      healthCheckMode: healthCheckMode,
-      healthyAfterSec: healthyAfterSec
-    )
+    let storage = try requireDefaultController()
+    return try storage.withStartupVerification(verification) {
+      try storage.activateCandidate(
+        hash: hash, maxCrashCount: maxCrashCount, healthCheckMode: healthCheckMode, healthyAfterSec: healthyAfterSec
+      )
+    }
   }
 
-  static func beginReload() -> URL? {
+  static func prepareStartupVerification(additionalHash: String? = nil) throws -> BundleDropStartupVerification {
+    try requireDefaultController().prepareStartupVerification(additionalHash: additionalHash)
+  }
+
+  static func reconcileBeforePreflight(verification: BundleDropStartupVerification?) {
+    guard let storage = defaultController() else { return }
+    storage.withStartupVerification(verification) { storage.reconcileBeforePreflight() }
+  }
+
+  static func beginReload(verification: BundleDropStartupVerification? = nil) -> URL? {
     guard BundleDropLocatorCore.hasRuntimeIdentityForOta(),
           BundleDropLocatorCore.isOtaEnabled(),
-          let controller = defaultController(),
-          let reload = controller.prepareReload(
-            embeddedBundleURL: BundleDropLocatorCore.embeddedBundleURL()
-          ) else { return nil }
+          let controller = defaultController() else { return nil }
+    let reload = controller.withStartupVerification(verification) {
+      controller.prepareReload(embeddedBundleURL: BundleDropLocatorCore.embeddedBundleURL())
+    }
+    guard let reload else { return nil }
     installReactLifecycleObservers()
     captureStartupSelection(reload.selection)
     return reload.url
@@ -77,8 +92,9 @@ enum BundleDropStartupRecoveryAdapter {
     try requireDefaultController().acknowledgeRecovery(eventId: eventId)
   }
 
-  static func rollback(forceEmbedded: Bool) throws -> BundleDropStartupRollbackResult {
-    let result = try requireDefaultController().rollback(forceEmbedded: forceEmbedded)
+  static func rollback(forceEmbedded: Bool, verification: BundleDropStartupVerification? = nil) throws -> BundleDropStartupRollbackResult {
+    let storage = try requireDefaultController()
+    let result = try storage.withStartupVerification(verification) { try storage.rollback(forceEmbedded: forceEmbedded) }
     clearCapturedAttempt()
     contentBindings.capture(hash: nil, attemptId: nil, bundleURL: nil)
     return result

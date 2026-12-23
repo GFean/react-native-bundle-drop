@@ -1,60 +1,4 @@
 import type { UserProperties } from '../fs/userProperties';
-import type { SupportedPatchAlgorithm } from '../patchAlgorithms';
-
-export type OtaResolveRequest = {
-  channelName: string;
-  platform: string;
-  runtimeVersion: string | null;
-  environment: string | null;
-  currentHash: string | null;
-  /** Known source channel of the running hash; omitted for unknown/legacy metadata. */
-  currentChannelName?: string;
-  currentUserProperties: UserProperties;
-  rejectedHashes: string[];
-  installId: string;
-  transport: {
-    manifestVersion: 1;
-    patchAlgorithms: string[];
-    supportsContentAddressedAssets: boolean;
-    /** Present only when this runtime sends the dedicated active-install heartbeat. */
-    activeInstallHeartbeatVersion?: 1;
-  };
-};
-
-export type OtaArtifactAuthorizationRequest = {
-  channelName: string;
-  platform: string;
-  runtimeVersion: string;
-  generation: number;
-  targetReleaseRef: string;
-  targetHash: string;
-  mode: 'full' | 'patch';
-  patchArtifactRef: string | null;
-  currentHash: string | null;
-  currentChannelName?: string;
-  rejectedHashes: string[];
-  installId: string;
-  transport: OtaResolveRequest['transport'];
-};
-
-export type OtaActiveInstallHeartbeat = {
-  channelName: string;
-  platform: string;
-  runtimeVersion: string;
-  installId: string;
-  currentHash: string | null;
-  environment?: string;
-  userProperties?: UserProperties;
-};
-
-export type OtaInstallTarget = {
-  bundleHash: string;
-  downloadUrl?: string;
-  manifestUrl: string;
-  bundleVersion?: number;
-  version?: string;
-  runtimeVersion: string;
-};
 
 export type OtaPatchSet = {
   algorithm: string;
@@ -65,40 +9,6 @@ export type OtaPatchSet = {
     missingAssetsHash?: string | null;
   };
 };
-
-export type OtaResolveResponse =
-  | {
-      action: 'NOOP';
-      reason?:
-        | 'UP_TO_DATE'
-        | 'CURRENT_BUNDLE_NEWER'
-        | 'ROLLOUT_PAUSED'
-        | 'ROLLOUT_NOT_ELIGIBLE'
-        | 'TARGETING_NOT_MATCHED'
-        | 'NO_PUBLISHED_BUNDLE'
-        | 'NO_COMPATIBLE_BUNDLE';
-      requestedRuntimeVersion?: string;
-      latestRuntimeVersionOnChannel?: string;
-    }
-  | { action: 'ROLLBACK'; reason?: string }
-  | {
-      action: 'INSTALL';
-      mode: 'full';
-      target: OtaInstallTarget & {
-        downloadUrl: string;
-      };
-    }
-  | {
-      action: 'INSTALL';
-      mode: 'patch';
-      baseHash: string;
-      target: OtaInstallTarget;
-      patchSet: OtaPatchSet;
-      fallback: {
-        mode: 'full';
-        downloadUrl: string;
-      };
-    };
 
 /**
  * Simplified update-check result returned by UI-facing APIs such as `useBundleDrop().checkLatest()`.
@@ -162,16 +72,6 @@ export type UpdateCheckResponse = {
     jsBundleHash?: string;
     fullBundleHash?: string;
   };
-};
-
-export type ReportPatchApplyFailurePayload = {
-  platform: string;
-  runtimeVersion: string;
-  installId?: string;
-  baseHash?: string;
-  targetHash: string;
-  algorithm?: SupportedPatchAlgorithm;
-  reason?: string;
 };
 
 export type PublicChannelsParams = {

@@ -2,8 +2,6 @@ import { Image, NativeModules, Platform } from 'react-native';
 
 import { resetClientApiMocks } from './mocks/api/clientApi';
 import { resetContextMocks } from './mocks/context';
-import { resetInstallFromZipMocks } from './mocks/install/installFromZip';
-import { resetUpdateCheckMocks } from './mocks/manager/updateCheck';
 import { resetImageManifestMock } from './mocks/image-manifest';
 import { resetInjectImageResolverMocks } from './mocks/injectImageResolver';
 import { resetNativeFsMocks } from './mocks/native/fs';
@@ -104,8 +102,6 @@ beforeEach(() => {
   resetContextMocks();
   resetNativeFsMocks();
   resetClientApiMocks();
-  resetInstallFromZipMocks();
-  resetUpdateCheckMocks();
   resetAxiosNodeMocks();
   resetAssetRegistryMock();
   resetPromptsMocks();

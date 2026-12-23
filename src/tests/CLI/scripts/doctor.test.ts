@@ -710,6 +710,112 @@ describe('CLI/scripts/doctor', () => {
     ]));
   });
 
+  it.each([false, true])('warns about channel conflicts and missing hooks with checkOnly=%s', async checkOnly => {
+    const projectRoot = createBareProject();
+    fs.appendFileSync(
+      path.join(projectRoot, 'bundle.drop.config.js'),
+      "\nmodule.exports.channel = 'release';\n" +
+        "module.exports.defaultChannel = 'legacy';\n" +
+        `module.exports.startup = { waitMs: 1500, policy: 'immediate', environment: 'production', checkOnly: ${checkOnly} };\n`,
+    );
+    const result = await inspectProject({ cwd: projectRoot, projectType: 'bare', platform: 'android' });
+    expect(result.checks).toEqual(expect.arrayContaining([
+      {
+        name: 'Native startup OTA',
+        status: 'warning',
+        message: expect.stringContaining('channel takes precedence'),
+      },
+      {
+        name: 'Native startup OTA',
+        status: 'warning',
+        message: expect.stringContaining('android entry point has no Bundle Drop preflight hook'),
+      },
+    ]));
+  });
+
+  it('checks startup eligibility and allows Android helpers in working native sources', async () => {
+    const projectRoot = createBareProject();
+    fs.rmSync(path.join(projectRoot, 'ios'), { recursive: true });
+    fs.appendFileSync(
+      path.join(projectRoot, 'bundle.drop.config.js'),
+      "\nmodule.exports.defaultChannel = 'legacy';\n" +
+        "module.exports.startup = { waitMs: 1500, policy: 'immediate', environment: 'production' };\n",
+    );
+    fs.appendFileSync(
+      path.join(projectRoot, 'android', 'app', 'src', 'main', 'java', 'com', 'fixture', 'MainActivity.kt'),
+      '\nfun startVerifiedRelease(activity: Activity) { BundleDropNativePaths.startStartupPreflight(activity) }\n',
+    );
+    const result = await inspectProject({ cwd: projectRoot, projectType: 'bare' });
+    expect(result.checks.filter(check => check.name === 'Native startup OTA')).toEqual([{
+      name: 'Native startup OTA',
+      status: 'warning',
+      message: expect.stringContaining('no explicit channel'),
+    }, {
+      name: 'Native startup OTA',
+      status: 'warning',
+      message: expect.stringContaining('at most 2,000 ms'),
+    }]);
+  });
+
+  it.each([
+    ['{ waitMs: -1 }', 'invalid'],
+    ['{ waitMs: 1500, policy: "immediate" }', 'startup.environment'],
+    ['{ waitMs: 1500, enabled: false }', null],
+    ['{ waitMs: 1500, policy: "manual" }', null],
+  ])('reports optional startup problems as warnings', async (startup, expected) => {
+    const projectRoot = createBareProject();
+    fs.appendFileSync(path.join(projectRoot, 'bundle.drop.config.js'), `\nmodule.exports.startup = ${startup};\n`);
+    const result = await inspectProject({ cwd: projectRoot, projectType: 'bare', platform: 'ios' });
+    const startupCheck = result.checks.find(check => check.name === 'Native startup OTA');
+    if (expected) {
+      expect(startupCheck?.status).toBe('warning');
+      expect(startupCheck?.message.toLowerCase()).toContain(expected);
+    } else {
+      expect(startupCheck).toBeUndefined();
+    }
+  });
+
+  it('reports an unreadable optional config during native startup diagnostics', async () => {
+    const projectRoot = createBareProject();
+    fs.writeFileSync(path.join(projectRoot, 'bundle.drop.config.js'), 'throw new Error("fixture");');
+    const result = await inspectProject({ cwd: projectRoot, projectType: 'bare', platform: 'ios' });
+    expect(result.checks).toContainEqual({
+      name: 'Native startup OTA',
+      status: 'warning',
+      message: 'Could not inspect the optional native startup config.',
+    });
+  });
+
+  it('recognizes an iOS Release preflight hook with a configured canonical channel', async () => {
+    const projectRoot = createBareProject();
+    fs.appendFileSync(
+      path.join(projectRoot, 'bundle.drop.config.js'),
+      "\nmodule.exports.channel = 'release';\n" +
+        "module.exports.startup = { waitMs: 1500, policy: 'immediate', environment: 'production' };\n",
+    );
+    fs.appendFileSync(
+      path.join(projectRoot, 'ios/Fixture/AppDelegate.swift'),
+      '\nfunc startVerifiedRelease() { BundleDropLocator.prepareStartup { startReact() } }\n',
+    );
+    const result = await inspectProject({ cwd: projectRoot, projectType: 'bare', platform: 'ios' });
+    expect(result.checks.filter(check => check.name === 'Native startup OTA')).toEqual([]);
+  });
+
+  it('expects Expo Android to supply its own Activity preflight hook', async () => {
+    const projectRoot = createExpoProject({
+      name: 'Fixture',
+      slug: 'fixture',
+      plugins: [PACKAGE_NAME],
+    }, { ios: 'ios-runtime', android: 'android-runtime' });
+    fs.appendFileSync(
+      path.join(projectRoot, 'bundle.drop.config.js'),
+      "\nmodule.exports.channel = 'release';\n" +
+        "module.exports.startup = { waitMs: 1500, policy: 'immediate', environment: 'production' };\n",
+    );
+    const result = await inspectProject({ cwd: projectRoot, projectType: 'expo', platform: 'android' });
+    expect(result.checks.filter(check => check.name === 'Native startup OTA')).toEqual([]);
+  });
+
   it.each([
     [
       'aliased package export',

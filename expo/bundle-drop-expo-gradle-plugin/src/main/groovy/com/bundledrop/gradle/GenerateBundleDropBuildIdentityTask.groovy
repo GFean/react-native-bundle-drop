@@ -28,6 +28,10 @@ abstract class GenerateBundleDropBuildIdentityTask extends DefaultTask {
   @PathSensitive(PathSensitivity.NONE)
   abstract RegularFileProperty getReceiptWriter()
 
+  @InputFile
+  @PathSensitive(PathSensitivity.NONE)
+  abstract RegularFileProperty getStartupWriter()
+
   @Internal
   abstract DirectoryProperty getExpoProjectRoot()
 
@@ -51,6 +55,16 @@ abstract class GenerateBundleDropBuildIdentityTask extends DefaultTask {
         '--candidate-output', outputFile.path,
         '--app-version', appVersion.get(),
         '--native-build-version', nativeBuildVersion.get()
+      ])
+    }.assertNormalExitValue()
+    def startupFile = outputDirectory.file('bundle-drop/startup-config.json').get().asFile
+    execOperations.exec { spec ->
+      spec.workingDir projectRoot
+      spec.executable nodeBinary.get()
+      spec.args([
+        startupWriter.get().asFile.path,
+        '--project-root', projectRoot.path,
+        '--output', startupFile.path
       ])
     }.assertNormalExitValue()
   }

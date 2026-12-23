@@ -2,57 +2,12 @@ import type { AxiosResponse } from 'axios';
 
 import { apiClient } from './client';
 import {
-  OtaResolveRequest,
-  OtaResolveResponse,
   PublicChannelsParams,
   ReportInstalledPayload,
-  ReportPatchApplyFailurePayload,
   ReportLocalRollbackPayload,
   BundleListParams,
   BundleListResponse,
-  OtaArtifactAuthorizationRequest,
-  OtaActiveInstallHeartbeat,
 } from './types';
-
-export function postOtaActiveInstallHeartbeat(
-  projectSlug: string,
-  payload: OtaActiveInstallHeartbeat,
-): Promise<AxiosResponse<void>> {
-  return apiClient.post(
-    `/projects/${encodeURIComponent(projectSlug)}/ota/active-install`,
-    payload,
-    {
-      headers: { Accept: 'application/json' },
-      timeout: 3000,
-    },
-  );
-}
-
-export function postOtaArtifactAuthorization(
-  projectSlug: string,
-  payload: OtaArtifactAuthorizationRequest,
-): Promise<AxiosResponse<OtaResolveResponse>> {
-  return apiClient.post(
-    `/projects/${encodeURIComponent(projectSlug)}/ota/artifacts/authorize`,
-    payload,
-    {
-      headers: { Accept: 'application/json' },
-      timeout: 15000,
-    },
-  );
-}
-
-export function postOtaResolve(
-  projectSlug: string,
-  payload: OtaResolveRequest,
-): Promise<AxiosResponse<OtaResolveResponse>> {
-  return apiClient.post(`/projects/${encodeURIComponent(projectSlug)}/ota/resolve`, payload, {
-    headers: {
-      Accept: 'application/json',
-    },
-    timeout: 15000,
-  });
-}
 
 export function getPublicChannels(params: PublicChannelsParams): Promise<AxiosResponse<string[]>> {
   const { projectSlug } = params;
@@ -71,22 +26,6 @@ export function reportInstalled(
 ): Promise<AxiosResponse<void>> {
   return apiClient.post(
     `/projects/${encodeURIComponent(projectSlug)}/bundle/${encodeURIComponent(hash)}/installed`,
-    payload,
-    {
-      headers: {
-        Accept: 'application/json',
-      },
-      timeout: 3000,
-    },
-  );
-}
-
-export function reportPatchApplyFailure(
-  projectSlug: string,
-  payload: ReportPatchApplyFailurePayload,
-): Promise<AxiosResponse<void>> {
-  return apiClient.post(
-    `/projects/${encodeURIComponent(projectSlug)}/ota/patch/apply-failure`,
     payload,
     {
       headers: {

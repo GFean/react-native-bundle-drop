@@ -1,6 +1,8 @@
 package com.bundledrop
 
 import android.content.Context
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
 import java.io.File
 import org.json.JSONObject
@@ -70,15 +72,51 @@ object BundleDropNativePaths {
   }
 
   @JvmStatic
+  fun startStartupPreflight(context: Context) {
+    try {
+      BundleDropStartupOta.get(context).startForegroundStartup()
+    } catch (_: Exception) {
+      Log.w("BundleDrop", "Could not start native OTA preflight. Starting normally.")
+    }
+  }
+
+  @JvmStatic
+  fun prepareStartup(context: Context, onReady: Runnable) {
+    val main = Looper.getMainLooper()
+    if (Looper.myLooper() != main) {
+      Handler(main).post { prepareStartup(context, onReady) }
+      return
+    }
+    val scheduled = try {
+      BundleDropStartupOta.get(context).prepareForegroundStartup {
+        if (Looper.myLooper() == main) onReady.run() else Handler(main).post(onReady)
+      }
+    } catch (_: Exception) {
+      Log.w("BundleDrop", "Could not start native OTA preflight. Starting normally.")
+      false
+    }
+    if (!scheduled) onReady.run()
+  }
+
+  @JvmStatic
   fun getDownloadedBundlePath(context: Context): String? {
     if (!BundleDropOtaPrefs.isOtaEnabled(context)) {
       BundleDropStartupRecovery.clearStartupSelection()
       return null
     }
-    resolveForBinary(context, readEmbeddedRuntimeVersion(context))
-    val selection = BundleDropStartupRecovery.selectForStartup(context)
-    logResolvedPath(selection.bundlePath)
-    return selection.bundlePath
+    val selection = try {
+      BundleDropStartupOta.get(context)
+        .selectFromBundleLoader(onMainThread = Looper.myLooper() == Looper.getMainLooper())
+    } catch (_: Exception) {
+      Log.w("BundleDrop", "Could not start native OTA preflight. Starting normally.")
+      null
+    }
+    return if (selection == null) {
+      getDownloadedBundlePath(context, readEmbeddedRuntimeVersion(context))
+    } else {
+      logResolvedPath(selection.path)
+      selection.path
+    }
   }
 
   internal fun getDownloadedBundlePath(context: Context, runtimeVersion: String?): String? {
@@ -94,6 +132,7 @@ object BundleDropNativePaths {
 
   internal fun getDownloadedBundlePathPassive(context: Context): String? {
     if (!BundleDropOtaPrefs.isOtaEnabled(context)) return null
+    BundleDropStartupOta.get(context).capturedBundleForSession()?.let { return it.path }
     val resolved = resolveForBinary(context, readEmbeddedRuntimeVersion(context))
     if (resolved == null) return null
     val path = BundleDropStartupRecovery.controller(context).resolvePassive()
@@ -116,6 +155,15 @@ object BundleDropNativePaths {
       Log.d("BundleDrop", "Binary updated, clearing OTA bundle")
     }
     return result.bundlePath
+  }
+
+  internal fun prepareBinary(context: Context, runtimeVersion: String) {
+    val stored = getStoredBinaryVersion(context)
+    val current = getBinaryVersionKey(context, runtimeVersion)
+    if (stored != null && stored != current) {
+      BundleDropOtaResolver.clearOtaState(File(context.filesDir, "bundle-drop"), context.filesDir)
+    }
+    if (stored != current) setStoredBinaryVersion(context, current)
   }
 
   private fun logResolvedPath(path: String?) {

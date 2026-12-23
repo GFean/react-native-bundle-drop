@@ -940,7 +940,7 @@ const hasConnectedSwiftFactoryDelegate = (
     'AppDelegate',
   );
   if (launchMethods.length !== 1) return false;
-  const launchBody = launchMethods[0].body;
+  const launchBody = unwrapSwiftStartupGate(launchMethods[0].body);
   const factoryCalls = [...launchBody.matchAll(/\bRCTReactNativeFactory\s*\(/g)];
   const startCalls = [...launchBody.matchAll(/\b([A-Za-z_]\w*)\s*\.\s*startReactNative\s*\(/g)];
   if (factoryCalls.length !== 1 || startCalls.length !== 1) return false;
@@ -1002,6 +1002,24 @@ const appDelegateSourceUrlPreservesBundleAuthority = (
     );
 };
 
+function unwrapSwiftStartupGate(body: string): string {
+  const declaration = /\blet startBundleDropReactNative(?:\s*:\s*\(\)\s*->\s*Void)? = \{ \[self\] in\s*/.exec(body);
+  if (!declaration) return body;
+  const opening = body.indexOf('{', declaration.index);
+  const closing = findBalancedBlockEnd(body, opening);
+  if (closing < 0) return body;
+  const start = /^\w+\??\.startReactNative\s*\(/.exec(body.slice(declaration.index + declaration[0].length));
+  if (!start) return body;
+  const startOpening = body.indexOf('(', declaration.index + declaration[0].length);
+  const startClosing = findBalancedBlockEnd(body, startOpening, '(', ')');
+  if (startClosing < 0 || body.slice(startClosing + 1, closing).trim()) return body;
+
+  const gate = /^\s*#if DEBUG\s+startBundleDropReactNative\(\)\s+#else\s+BundleDropLocator\.prepareStartup\((?:in: windowScene, )?completion: startBundleDropReactNative\)\s+#endif\b/.exec(body.slice(closing + 1));
+  if (!gate) return body;
+  const call = body.slice(declaration.index + declaration[0].length, startClosing + 1);
+  return body.slice(0, declaration.index) + call + body.slice(closing + 1 + gate[0].length);
+}
+
 const swiftSceneStartupMethod = (nativeCode: string) => {
   const scene = findNamedType(nativeCode, 'SceneDelegate');
   if (!scene ||
@@ -1023,7 +1041,7 @@ const swiftSceneStartupMethod = (nativeCode: string) => {
     /(?:^|\n)\s*func\s+scene\s*\(\s*_\s+scene\s*:\s*UIScene\s*,\s*willConnectTo\s+session\s*:\s*UISceneSession\s*,\s*options\s+connectionOptions\s*:\s*UIScene\.ConnectionOptions\s*\)\s*(\{)/g;
   const launchMethods = methodsOwnedBy(nativeCode, sceneConnectMethod, 'SceneDelegate');
   if (launchMethods.length !== 1) return null;
-  const release = releaseSource(launchMethods[0].body).trim();
+  const release = releaseSource(unwrapSwiftStartupGate(launchMethods[0].body)).trim();
   const stockLaunch = new RegExp([
     /^guard\s+let\s+windowScene\s*=\s*scene\s+as\?\s*UIWindowScene\s+else\s*\{\s*return\s*\}/,
     /dependencyProvider\s*=\s*RCTAppDependencyProvider\s*\(\s*\)/,

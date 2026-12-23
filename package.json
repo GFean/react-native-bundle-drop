@@ -1,7 +1,7 @@
 {
   "name": "@gfean/react-native-bundle-drop",
   "version": "0.14.0",
-  "nativeVersion": "0.6.4",
+  "nativeVersion": "0.6.6",
   "description": "Over-the-air (OTA) updates for Expo and bare React Native with staged rollouts, smaller patch downloads, and rollback.",
   "main": "lib/index.js",
   "types": "lib/index.d.ts",
@@ -40,6 +40,7 @@
     "test": "jest --runInBand",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "test:cli:compat": "node scripts/check-cli-compatibility.cjs",
+    "test:types:consumer": "node scripts/check-consumer-types.cjs",
     "test:coverage": "jest --runInBand --coverage",
     "coverage:check": "node scripts/check-coverage-thresholds.cjs",
     "coverage:gate": "yarn test:coverage && yarn coverage:check",
@@ -48,6 +49,7 @@
     "test:ios": "node scripts/run-ios-tests.cjs",
     "test:expo:plugin": "node --test plugin/__tests__/*.test.js",
     "package:check": "node scripts/check-package-contents.cjs",
+    "package:build": "node scripts/build-package.cjs",
     "audit:production": "yarn npm audit --environment production --recursive --severity high",
     "codeql:local:fast": "node scripts/run-codeql-local.cjs fast",
     "codeql:local:full": "node scripts/run-codeql-local.cjs full",
@@ -117,7 +119,8 @@
     "expo/bundle-drop-expo-gradle-plugin/src/main/**",
     "expo/ios/Sources/**",
     "README.md",
-    "docs/native-fingerprint.md"
+    "docs/native-fingerprint.md",
+    "docs/native-startup-setup.md"
   ],
   "keywords": [
     "react-native",
@@ -170,9 +173,9 @@
     "figures": "3.2.0",
     "form-data": "4.0.6",
     "fs-extra": "11.4.1",
-    "glob": "14.0.6",
+    "glob": "14.0.7",
     "ignore": "5.3.2",
-    "minimatch": "11.0.9",
+    "minimatch": "11.0.10",
     "plist": "5.1.2",
     "prompts": "2.4.2",
     "resolve-from": "5.0.0",

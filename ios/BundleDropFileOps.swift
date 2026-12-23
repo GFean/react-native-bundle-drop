@@ -226,10 +226,26 @@ enum BundleDropFileOps {
     fileManager: FileManager = .default,
     completion: @escaping (Result<Void, Error>) -> Void
   ) {
+    downloadToFile(request: URLRequest(url: url), destPath: destPath, maxBytes: maxBytes,
+                   configuration: configuration, fileManager: fileManager, completion: completion)
+  }
+
+  static func downloadToFile(
+    request: URLRequest,
+    destPath: String,
+    maxBytes: Int64,
+    configuration: URLSessionConfiguration,
+    fileManager: FileManager = .default,
+    allowRedirects: Bool = true,
+    captureConflictBody: Bool = false,
+    completion: @escaping (Result<Void, Error>) -> Void
+  ) {
     let delegate = BundleDropDownloadDelegate(
       destURL: URL(fileURLWithPath: destPath),
       maxBytes: maxBytes,
       fileManager: fileManager,
+      allowRedirects: allowRedirects,
+      captureConflictBody: captureConflictBody,
       completion: completion
     )
     let session = URLSession(
@@ -238,7 +254,7 @@ enum BundleDropFileOps {
       delegateQueue: nil
     )
     delegate.session = session
-    session.dataTask(with: url).resume()
+    session.dataTask(with: request).resume()
   }
 
   static func error(_ message: String) -> NSError {
@@ -255,6 +271,9 @@ private final class BundleDropDownloadDelegate: NSObject, URLSessionDataDelegate
   private let maxBytes: Int64
   private let fileManager: FileManager
   private let completion: (Result<Void, Error>) -> Void
+  private let allowRedirects: Bool
+  private let captureConflictBody: Bool
+  private var conflictBody: Data?
   private var fileHandle: FileHandle?
   private var bytesWritten: Int64 = 0
   private var finished = false
@@ -265,11 +284,15 @@ private final class BundleDropDownloadDelegate: NSObject, URLSessionDataDelegate
     destURL: URL,
     maxBytes: Int64,
     fileManager: FileManager,
+    allowRedirects: Bool,
+    captureConflictBody: Bool,
     completion: @escaping (Result<Void, Error>) -> Void
   ) {
     self.destURL = destURL
     self.maxBytes = maxBytes
     self.fileManager = fileManager
+    self.allowRedirects = allowRedirects
+    self.captureConflictBody = captureConflictBody
     self.completion = completion
   }
 
@@ -286,7 +309,14 @@ private final class BundleDropDownloadDelegate: NSObject, URLSessionDataDelegate
     }
 
     guard (200...299).contains(httpResponse.statusCode) else {
-      fail(BundleDropFileOps.error("HTTP \(httpResponse.statusCode)"))
+      if captureConflictBody && httpResponse.statusCode == 409 {
+        conflictBody = Data()
+        completionHandler(.allow)
+        return
+      }
+      fail(NSError(domain: "BundleDropHTTP", code: httpResponse.statusCode, userInfo: [
+        NSLocalizedDescriptionKey: "HTTP \(httpResponse.statusCode)",
+      ]))
       completionHandler(.cancel)
       return
     }
@@ -313,10 +343,28 @@ private final class BundleDropDownloadDelegate: NSObject, URLSessionDataDelegate
 
   func urlSession(
     _ session: URLSession,
+    task: URLSessionTask,
+    willPerformHTTPRedirection response: HTTPURLResponse,
+    newRequest request: URLRequest,
+    completionHandler: @escaping (URLRequest?) -> Void
+  ) {
+    completionHandler(allowRedirects ? request : nil)
+  }
+
+  func urlSession(
+    _ session: URLSession,
     dataTask: URLSessionDataTask,
     didReceive data: Data
   ) {
     guard !finished else { return }
+    if let body = conflictBody {
+      if body.count + data.count > 4_096 {
+        fail(conflictError())
+      } else {
+        conflictBody?.append(data)
+      }
+      return
+    }
 
     let nextBytesWritten = bytesWritten + Int64(data.count)
     if nextBytesWritten > maxBytes {
@@ -338,6 +386,11 @@ private final class BundleDropDownloadDelegate: NSObject, URLSessionDataDelegate
   ) {
     guard !finished else { return }
 
+    if let body = conflictBody {
+      fail(conflictError(error == nil ? body : nil))
+      return
+    }
+
     if let error = error {
       fail(error)
       return
@@ -356,6 +409,12 @@ private final class BundleDropDownloadDelegate: NSObject, URLSessionDataDelegate
     try? fileManager.removeItem(at: destURL)
     completion(.failure(error))
     session?.invalidateAndCancel()
+  }
+
+  private func conflictError(_ body: Data? = nil) -> NSError {
+    var info: [String: Any] = [NSLocalizedDescriptionKey: "HTTP 409"]
+    info["BundleDropHTTPBody"] = body
+    return NSError(domain: "BundleDropHTTP", code: 409, userInfo: info)
   }
 
   private func closeFile() {

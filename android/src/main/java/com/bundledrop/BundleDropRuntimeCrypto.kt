@@ -19,6 +19,21 @@ object BundleDropRuntimeCrypto {
       .digest(value.toByteArray(StandardCharsets.UTF_8))
       .joinToString("") { "%02x".format(it) }
 
+  internal fun encodeBase64Url(value: String): String {
+    val bytes = value.toByteArray(StandardCharsets.UTF_8)
+    return buildString {
+      for (index in bytes.indices step 3) {
+        val a = bytes[index].toInt() and 0xff
+        val b = bytes.getOrNull(index + 1)?.toInt()?.and(0xff)
+        val c = bytes.getOrNull(index + 2)?.toInt()?.and(0xff)
+        append(BASE64_URL_ALPHABET[a shr 2])
+        append(BASE64_URL_ALPHABET[((a and 3) shl 4) or ((b ?: 0) shr 4)])
+        if (b != null) append(BASE64_URL_ALPHABET[((b and 15) shl 2) or ((c ?: 0) shr 6)])
+        if (c != null) append(BASE64_URL_ALPHABET[c and 63])
+      }
+    }
+  }
+
   fun verifyEs256Signature(
     signingInput: String,
     signatureBase64Url: String,
@@ -44,7 +59,7 @@ object BundleDropRuntimeCrypto {
     }
   }
 
-  private fun decodeBase64Url(value: String): ByteArray {
+  internal fun decodeBase64Url(value: String): ByteArray {
     require(value.length % 4 != 1) { "Invalid base64url value" }
     require(value.all { BASE64_URL_ALPHABET.indexOf(it) >= 0 }) { "Invalid base64url value" }
     val output = ArrayList<Byte>((value.length * 3) / 4)
