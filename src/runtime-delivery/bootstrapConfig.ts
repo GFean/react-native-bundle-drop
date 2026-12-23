@@ -38,6 +38,9 @@ export type RuntimeDeliveryPublicKey = {
 export type RuntimeDeliveryConfig = {
   manifestBaseUrl: string;
   manifestAccessId: string;
+  edgeAuthorizationChannel?: string;
+  edgeAuthorizationVersion?: 1;
+  directArtifactAuthorizationOrigin?: string;
   publicKeys: Record<string, RuntimeDeliveryPublicKey>;
 };
 
@@ -133,11 +136,18 @@ export function normalizeRuntimeDeliveryBootstrap(
   }
   const publicKeys = normalizePublicKeys(value.publicKeys);
   if (!publicKeys) return undefined;
+  const edgeAuthorizationChannel = value.edgeAuthorizationChannel;
+  const scopedEdge = typeof edgeAuthorizationChannel === 'string' &&
+    edgeAuthorizationChannel.length > 0 && edgeAuthorizationChannel.length <= 128 &&
+    edgeAuthorizationChannel.trim() === edgeAuthorizationChannel &&
+    !/[\u0000-\u001f\u007f]/.test(edgeAuthorizationChannel);
 
   return {
     manifestBaseUrl,
     manifestAccessId: value.manifestAccessId,
     publicKeys,
+    ...(scopedEdge ? { edgeAuthorizationChannel } : {}),
+    ...(value.edgeAuthorizationVersion === 1 ? { edgeAuthorizationVersion: 1 as const } : {}),
   };
 }
 
@@ -308,7 +318,18 @@ export function readRuntimeDeliveryBootstrap(params: {
   projectRoot: string;
   expectedIdentity?: RuntimeDeliveryProjectIdentity;
 }): RuntimeDeliveryBootstrapLockfile | null {
-  return inspectRuntimeDeliveryBootstrap(params)?.bootstrap ?? null;
+  const bootstrap = inspectRuntimeDeliveryBootstrap(params)?.bootstrap ?? null;
+  const confirmedOrigin = process.env.BUNDLE_DROP_DIRECT_ARTIFACT_AUTHORIZATION_ORIGIN;
+  if (!confirmedOrigin || bootstrap?.runtimeDelivery.edgeAuthorizationVersion !== 1) return bootstrap;
+
+  const server = new URL(bootstrap.project.serverUrl);
+  if (server.protocol !== 'https:' || server.origin !== confirmedOrigin || server.href !== `${server.origin}/`) {
+    return bootstrap;
+  }
+  return {
+    ...bootstrap,
+    runtimeDelivery: { ...bootstrap.runtimeDelivery, directArtifactAuthorizationOrigin: bootstrap.project.serverUrl },
+  };
 }
 
 export function serializeRuntimeDeliveryBootstrapLockfile(

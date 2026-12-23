@@ -7,7 +7,7 @@ type ExpoNativeIdentityConstants = {
 
 export function resolveExpoNativeRuntimeVersion(
   source: 'appVersion' | 'nativeVersion',
-): string {
+): string | undefined {
   const identity = NativeModules.BundleDropExpoIdentity as
     | ExpoNativeIdentityConstants
     | undefined;
@@ -17,10 +17,7 @@ export function resolveExpoNativeRuntimeVersion(
     typeof appVersion !== 'string' || !appVersion.trim() ||
     typeof appBuildVersion !== 'string' || !appBuildVersion.trim()
   ) {
-    throw new Error(
-      'Bundle Drop could not read the Expo native build version. ' +
-        'Create a new native binary with the Bundle Drop Expo adapter.',
-    );
+    return undefined;
   }
   return source === 'appVersion'
     ? appVersion

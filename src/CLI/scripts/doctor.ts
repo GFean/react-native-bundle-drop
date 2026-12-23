@@ -6,6 +6,12 @@ import {
   hasBareAndroidStartupIntegration,
   hasBareIosStartupIntegration,
 } from './native-setup-contract';
+import { hasNativeStartupHook } from './native/startup-host-wiring';
+import { planStockAndroidLauncher } from './native/android-launcher-wiring';
+import {
+  inspectProjectStartupOptions,
+  normalizeProjectChannel,
+} from '../../projectStartupOptions';
 
 import {
   detectProjectType,
@@ -662,6 +668,71 @@ async function inspectBareProject(
   return checks;
 }
 
+function checkNativeStartupSettings(
+  projectRoot: string,
+  projectType: ProjectType,
+  platforms: MobilePlatform[],
+): DoctorCheck[] {
+  const configPath = path.join(projectRoot, 'bundle.drop.config.js');
+  if (!fs.existsSync(configPath)) return [];
+
+  const name = 'Native startup OTA';
+  try {
+    delete require.cache[require.resolve(configPath)];
+    const config = require(configPath);
+    const { channel, waitMs, policy, enabled, warning } = inspectProjectStartupOptions(config);
+    const legacyChannel = normalizeProjectChannel(config?.defaultChannel);
+    const checks: DoctorCheck[] = [];
+    if (channel && legacyChannel && channel !== legacyChannel) {
+      checks.push({
+        name,
+        status: 'warning',
+        message: 'channel and defaultChannel differ. channel takes precedence. defaultChannel is a legacy JavaScript fallback.',
+      });
+    }
+    if (warning) {
+      checks.push({ name, status: 'warning', message: warning });
+    } else if (waitMs > 0 && enabled && policy !== 'manual') {
+      if (!channel) {
+        checks.push({
+          name,
+          status: 'warning',
+          message: 'There is no explicit channel. A native startup check needs channel or a saved startup channel override.',
+        });
+      }
+      for (const platform of platforms) {
+        if (platform === 'android' && projectType === 'expo') continue;
+        const nativeRoot = path.join(projectRoot, platform);
+        if (!fs.existsSync(nativeRoot)) continue;
+        const sourceFiles = platform === 'ios'
+          ? ['AppDelegate.swift', 'AppDelegate.mm', 'AppDelegate.m', 'SceneDelegate.swift']
+          : ['MainActivity.kt', 'MainActivity.java'];
+        const sources = sourceFiles.flatMap(file => findFiles(nativeRoot, file));
+        const activitySources = new Map(sources.map(file => [
+          path.relative(projectRoot, file).split(path.sep).join('/'),
+          fs.readFileSync(file, 'utf8'),
+        ]));
+        if (![...activitySources.values()].some(source => hasNativeStartupHook(source, platform))) {
+          checks.push({
+            name,
+            status: 'warning',
+            message: `The ${platform} entry point has no Bundle Drop preflight hook. Regenerate the supported template or follow the manual native startup setup, then rebuild.`,
+          });
+        } else if (platform === 'android' && planStockAndroidLauncher(projectRoot, activitySources).kind !== 'ready') {
+          checks.push({
+            name,
+            status: 'warning',
+            message: 'The Android async launch gate could not be verified. The direct UI-thread loader uses at most 2,000 ms of the remaining wait. Run setup for stock launchers or follow the manual native startup setup.',
+          });
+        }
+      }
+    }
+    return checks;
+  } catch {
+    return [{ name, status: 'warning', message: 'Could not inspect the optional native startup config.' }];
+  }
+}
+
 export async function inspectProject(options: DoctorOptions = {}): Promise<{
   projectRoot: string;
   projectType: ProjectType;
@@ -676,6 +747,7 @@ export async function inspectProject(options: DoctorOptions = {}): Promise<{
   const checks = projectType === 'expo'
     ? await inspectExpoProject(projectRoot, platforms)
     : await inspectBareProject(projectRoot, platforms);
+  checks.push(...checkNativeStartupSettings(projectRoot, projectType, platforms));
   return { projectRoot, projectType, checks };
 }
 

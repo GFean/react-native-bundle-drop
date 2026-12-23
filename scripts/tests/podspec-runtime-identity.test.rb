@@ -37,6 +37,16 @@ class PodspecRuntimeIdentityTest < Minitest::Test
         source: config.projectType === 'expo' ? 'expo' : 'bundle-drop',
         runtimeVersion: config.runtimeVersion.ios, seenProjectRoot: root}));
     JS
+    File.write(File.join(File.dirname(writer), 'write-startup-config.js'), <<~JS)
+      const fs = require('node:fs');
+      const path = require('node:path');
+      const root = process.argv[3];
+      const target = process.argv[5];
+      const configPath = path.join(root, 'bundle.drop.config.js');
+      const source = fs.existsSync(configPath) ? require(configPath) : {};
+      fs.mkdirSync(path.dirname(target), {recursive: true});
+      fs.writeFileSync(target, JSON.stringify({schemaVersion: 1, waitMs: source.startup?.waitMs ?? 0}));
+    JS
     package
   end
 
@@ -58,7 +68,7 @@ class PodspecRuntimeIdentityTest < Minitest::Test
   end
 
   def output_path(package, spec)
-    File.join(package, spec.attributes_hash.fetch('resources'))
+    File.join(package, spec.attributes_hash.fetch('resources').first)
   end
 
   def regenerate(spec, package, node = ENV.fetch('NODE_BINARY', 'node'))
@@ -113,11 +123,18 @@ class PodspecRuntimeIdentityTest < Minitest::Test
     app = app_at(@temporary, 'fresh app', nil)
     spec = evaluate(package, app)
     output = output_path(package, spec)
+    startup = File.join(package, spec.attributes_hash.fetch('resources').last)
+    assert_equal "bundle-drop-startup-config.json", File.basename(startup)
+    assert_equal 0, JSON.parse(File.read(startup)).fetch('waitMs')
     assert_equal 'unconfigured', JSON.parse(File.read(output)).fetch('source')
     configure(app, 'manual-after-setup')
+    File.open(File.join(app, 'bundle.drop.config.js'), 'a') do |file|
+      file.write("module.exports.startup = { waitMs: 1200 };\n")
+    end
     _, stderr, status = regenerate(spec, package)
     assert status.success?, stderr
     assert_equal 'manual-after-setup', JSON.parse(File.read(output)).fetch('runtimeVersion')
+    assert_equal 1200, JSON.parse(File.read(startup)).fetch('waitMs')
     refute spec.consumer(:ios).script_phases.first.key?(:output_files)
   end
 

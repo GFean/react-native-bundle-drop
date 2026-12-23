@@ -90,7 +90,6 @@ const FILE_THRESHOLDS = {
   'src/injectImageResolver.ts': { statements: 98, branches: 90, functions: 100, lines: 98 },
   'src/manager/updateState.ts': { statements: 100, branches: 92, functions: 100, lines: 100 },
   'src/scripts/bundle.ts': { statements: 99, branches: 83, functions: 100, lines: 99 },
-  'src/scripts/download-bundle.ts': { statements: 97, branches: 96, functions: 100, lines: 97 },
 };
 
 if (!fs.existsSync(COVERAGE_PATH)) {

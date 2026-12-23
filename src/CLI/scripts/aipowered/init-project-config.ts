@@ -10,6 +10,12 @@ import type { ProjectType } from '../../../expo';
 import { planBareMetroConfig } from '../bare-metro-config';
 import { inspectProject, runDoctor } from '../doctor';
 import {
+  hasBareAndroidStartupIntegration,
+  hasBareIosStartupIntegration,
+} from '../native-setup-contract';
+import { planStockAndroidLauncher } from '../native/android-launcher-wiring';
+import { wireAndroidStartup, wireIosStartup } from '../native/startup-host-wiring';
+import {
   applyExpoConfigurationChanges,
   hasDynamicExpoConfig,
   planExpoProjectConfiguration,
@@ -91,6 +97,45 @@ export type InitProjectOptions = {
 };
 
 const sha256 = (content: string) => crypto.createHash('sha256').update(content).digest('hex');
+
+function addBareStartupWiring(
+  originals: Map<string, string>,
+  eligiblePaths: readonly string[],
+  changes: AiPatchPlan[],
+): AiPatchPlan[] {
+  const byPath = new Map(changes.map(change => [change.file, change]));
+  const hasAndroidBundleOwner = eligiblePaths.some(file =>
+    /\/MainApplication\.(kt|java)$/.test(file) && hasBareAndroidStartupIntegration(
+      byPath.get(file)?.updated ?? originals.get(file) ?? '',
+      { checkInlineReactHost: true },
+    ),
+  );
+  for (const file of eligiblePaths) {
+    const original = originals.get(file);
+    if (!original) continue;
+    const planned = byPath.get(file);
+    const current = planned?.updated ?? original;
+    let updated = current;
+    if (hasAndroidBundleOwner && /\/MainActivity\.(kt|java)$/.test(file)) {
+      updated = wireAndroidStartup(current, file.endsWith('.kt') ? 'kt' : 'java');
+    } else if (/\/(?:AppDelegate|SceneDelegate)\.(swift|m|mm)$/.test(file) &&
+                hasBareIosStartupIntegration(file, current)) {
+      updated = wireIosStartup(current, file.endsWith('.swift') ? 'swift' : 'objc');
+    }
+    if (updated === current) continue;
+
+    const reason = 'Prepare native OTA before the first Release React host loads.';
+    byPath.set(file, {
+      file,
+      updated,
+      originalSha256: sha256(original),
+      confidence: planned?.confidence ?? 'high',
+      decisionType: planned?.decisionType ?? 'safe_auto_patch',
+      reason: planned ? `${planned.reason} ${reason}` : reason,
+    });
+  }
+  return [...byPath.values()];
+}
 
 const inspectPlanningFile = (projectRoot: string, relativePath: string) => {
   if (!fs.existsSync(projectRoot)) return { exists: false, content: '', mode: 0o666 };
@@ -537,6 +582,17 @@ export async function initProjectConfigAi(options: InitProjectOptions = {}): Pro
   }
 
   if (nativeScan && verifiedNativePaths) {
+    const nativeChanges = addBareStartupWiring(originals, nativeScan.request.nativeEditPaths, aiChanges);
+    const plannedNativeSources = new Map(nativeChanges.map(change => [change.file, change.updated]));
+    const activitySources = new Map(nativeScan.request.nativeEditPaths
+      .filter(file => /\/MainActivity\.(kt|java)$/.test(file))
+      .map(file => [file, plannedNativeSources.get(file) ?? originals.get(file) ?? '']));
+    const androidLauncher = planStockAndroidLauncher(projectRoot, activitySources);
+    if (activitySources.size && androidLauncher.kind === 'manual') {
+      console.log(chalk.yellow(
+        'This Android launcher needs manual asynchronous startup wiring. ' + DOCS_MANUAL_SETUP_URL,
+      ));
+    }
     const metroChange = planBareMetroConfig(projectRoot);
     const bundleConfigFile = inspectPlanningFile(projectRoot, 'bundle.drop.config.js');
     const bundleConfigExists = bundleConfigFile.exists;
@@ -556,6 +612,7 @@ export async function initProjectConfigAi(options: InitProjectOptions = {}): Pro
         }
       : null;
     const localChanges = [
+      ...androidLauncher.changes,
       metroChange,
       bundleConfigChange,
       bootstrapChange,
@@ -563,7 +620,7 @@ export async function initProjectConfigAi(options: InitProjectOptions = {}): Pro
     ].filter(
       (change): change is NonNullable<typeof change> => Boolean(change),
     );
-    if (!aiChanges.length && !localChanges.length && !migrateCodePush) {
+    if (!nativeChanges.length && !localChanges.length && !migrateCodePush) {
       console.log(chalk.gray('The setup planner proposed no changes.'));
       if (!options.dryRun) {
         logRuntimeInitializationNextStep();
@@ -571,7 +628,7 @@ export async function initProjectConfigAi(options: InitProjectOptions = {}): Pro
       return;
     }
     const bareOriginals = new Map(originals);
-    const previewChanges = [...aiChanges];
+    const previewChanges = [...nativeChanges];
     for (const localChange of localChanges) {
       bareOriginals.set(localChange.file, localChange.original || '');
       previewChanges.push({
@@ -613,13 +670,23 @@ export async function initProjectConfigAi(options: InitProjectOptions = {}): Pro
         dependencyBackup = removeCodePushWithPackageManager(projectRoot);
         assertNativeSetupSnapshot(nativeScan, [], true);
       }
-      result = applySetupPatchPlans({ projectRoot, projectType, changes: aiChanges, verifiedNativePaths });
-      assertNativeSetupSnapshot(nativeScan, aiChanges, Boolean(dependencyBackup));
+      result = applySetupPatchPlans({
+        projectRoot,
+        projectType,
+        changes: nativeChanges,
+        verifiedNativePaths: new Set(nativeChanges.map(change => change.file)),
+      });
+      assertNativeSetupSnapshot(nativeScan, nativeChanges, Boolean(dependencyBackup));
       if (migrateCodePush) assertNoCodePushMigrationResidue(projectRoot, new Set());
+      if (androidLauncher.kind === 'planned' &&
+          planStockAndroidLauncher(projectRoot, activitySources).kind !== 'planned') {
+        throw new Error('Android launcher routing changed during review. Rerun setup with the current manifest.');
+      }
       if (localChanges.length) {
         metroResult = applyExpoConfigurationChanges({
           projectRoot,
           changes: localChanges,
+          ...(androidLauncher.changes.length ? { allowBareAndroidLauncher: true } : {}),
         });
       }
     } catch (error) {

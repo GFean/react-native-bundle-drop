@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.Intent
 import android.util.Log
 import com.facebook.react.bridge.*
+import com.facebook.react.modules.core.DeviceEventManagerModule
 import com.facebook.react.modules.network.OkHttpClientProvider
 import java.io.File
 import org.json.JSONArray
@@ -24,6 +25,84 @@ class BundleDropModule(reactContext: ReactApplicationContext) :
   }
 
   override fun getName(): String = "BundleDrop"
+
+  private val startupOta get() = BundleDropStartupOta.get(reactApplicationContext)
+  private val emitOtaProgress: (JSONObject) -> Unit = { progress ->
+    runCatching {
+      reactApplicationContext.getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter::class.java)
+        .emit("BundleDropOtaProgress", jsonObjectToWritableMap(progress))
+    }
+  }
+
+  override fun invalidate() {
+    if (startupOta.progress === emitOtaProgress) startupOta.progress = null
+    super.invalidate()
+  }
+
+  @ReactMethod
+  fun addListener(eventName: String) {
+    if (eventName == "BundleDropOtaProgress") startupOta.progress = emitOtaProgress
+  }
+
+  @ReactMethod
+  fun removeListeners(count: Int) = Unit
+
+  private fun runOtaBridge(promise: Promise, failureCode: String = "ERR_BUNDLE_DROP_OTA", action: () -> Any?) {
+    BundleDropStartupOta.runOnWorker {
+      try {
+        promise.resolve(action())
+      } catch (error: Exception) {
+        val code = when (error) {
+          is BundleDropOtaTransferException -> "DOWNLOAD_FAILED"
+          is BundleDropOtaResolveException -> "RESOLVE_FAILED"
+          else -> failureCode
+        }
+        val message = when (code) {
+          "DOWNLOAD_FAILED" -> "Failed to download OTA update"
+          "RESOLVE_FAILED" -> "Failed to resolve OTA update"
+          "INSTALL_FAILED" -> "Failed to verify or stage OTA update"
+          "APPLY_FAILED" -> "Failed to apply staged OTA update"
+          else -> "Native OTA request failed"
+        }
+        promise.reject(code, message)
+      }
+    }
+  }
+
+  @ReactMethod
+  fun configureOtaSession(request: String, promise: Promise) {
+    startupOta.progress = emitOtaProgress
+    runOtaBridge(promise) { startupOta.configureSession(JSONObject(request)) }
+  }
+
+  @ReactMethod
+  fun setStartupChannelOverride(channelName: String?, promise: Promise) =
+    runOtaBridge(promise) { startupOta.setOverride(channelName) }
+
+  @ReactMethod
+  fun setOtaSessionChannel(channelName: String, promise: Promise) =
+    runOtaBridge(promise) { startupOta.setSessionChannel(channelName); null }
+
+  @ReactMethod
+  fun resolveOtaUpdate(request: String, promise: Promise) =
+    runOtaBridge(promise, "RESOLVE_FAILED") { startupOta.resolve(JSONObject(request)) }
+
+  @ReactMethod
+  fun stageOtaUpdate(request: String, promise: Promise) =
+    runOtaBridge(promise, "INSTALL_FAILED") { startupOta.stage(JSONObject(request)) }
+
+  @ReactMethod
+  fun getStagedOtaUpdate(promise: Promise) =
+    runOtaBridge(promise) { startupOta.staged() }
+
+  @ReactMethod
+  fun getOtaInstallId(promise: Promise) = runOtaBridge(promise) {
+    BundleDropOtaDelivery.readOrCreateInstallId(File(reactApplicationContext.filesDir, "bundle-drop"))
+  }
+
+  @ReactMethod
+  fun activateStagedOtaUpdate(hash: String, promise: Promise) =
+    runOtaBridge(promise, "APPLY_FAILED") { startupOta.activate(hash) }
 
   @ReactMethod
   fun getDownloadedBundlePath(promise: Promise) {
@@ -419,6 +498,7 @@ class BundleDropModule(reactContext: ReactApplicationContext) :
     (map as MutableMap<String, Any?>)["nativeRuntimeVersion"] =
       BundleDropNativePaths.readEmbeddedRuntimeVersion(reactApplicationContext)
     map["startupRecoveryProtocolVersion"] = BundleDropStartupRecoveryController.PROTOCOL_VERSION
+    map["nativeOtaProtocolVersion"] = 1
     @Suppress("UNCHECKED_CAST")
     (map as MutableMap<String, Any?>)["startupRecoverySelectedHash"] =
       BundleDropStartupRecovery.startupSelectedHash()

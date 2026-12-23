@@ -1,0 +1,100 @@
+// Standalone SDK test configuration. The published Android library does not load this script.
+apply plugin: "jacoco"
+
+android.defaultConfig.testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
+
+// The standalone unit-test build resolves "react-android:+" to exercise the module
+// against the newest React Native. Gradle's "+" also matches pre-releases, and a
+// pre-release react-android (e.g. 0.87.0-rc.1) can ship newer Kotlin metadata than
+// the standalone Kotlin compiler (BundleDrop_kotlinVersion) can read, which breaks
+// compileDebugKotlin. Reject pre-release candidates so "+" keeps meaning "latest
+// stable" without pinning a specific version.
+configurations.all {
+  resolutionStrategy.componentSelection.all { selection ->
+    if (selection.candidate.group == "com.facebook.react"
+        && selection.candidate.module == "react-android"
+        && selection.candidate.version ==~ /(?i).*[-.](rc|alpha|beta|snapshot|dev|preview|m)\d*.*/) {
+      selection.reject("pre-release React Native is unsupported by the pinned standalone Kotlin toolchain")
+    }
+  }
+}
+
+dependencies {
+  compileOnly "com.facebook.react:react-android:+"
+  testImplementation "junit:junit:4.13.2"
+  testImplementation "com.squareup.okhttp3:okhttp:4.12.0"
+  testImplementation "org.json:json:20231013"
+  testImplementation "androidx.test:core:1.6.1"
+  testImplementation "org.robolectric:robolectric:4.14.1"
+  androidTestImplementation "junit:junit:4.13.2"
+  androidTestImplementation "androidx.test:core:1.6.1"
+  androidTestImplementation "androidx.test:runner:1.6.2"
+  androidTestImplementation "androidx.test.ext:junit:1.2.1"
+}
+
+android.testOptions.unitTests.all {
+  jacoco {
+    includeNoLocationClasses = true
+    excludes = ["jdk.internal.*"]
+  }
+}
+
+def excludedFromCoverage = ["**/BundleDropModule*", "**/BundleDropPackage*"]
+
+tasks.register("jacocoTestReport", JacocoReport) {
+  dependsOn "testDebugUnitTest"
+  group = "verification"
+  description = "Generate JaCoCo coverage report for debug unit tests"
+
+  def mainSrc = "${project.projectDir}/src/main/java"
+  def debugTree = fileTree(
+    dir: "${buildDir}/tmp/kotlin-classes/debug",
+    excludes: excludedFromCoverage
+  )
+  def execData = file("${buildDir}/jacoco/testDebugUnitTest.exec")
+
+  sourceDirectories.setFrom(files(mainSrc))
+  classDirectories.setFrom(debugTree)
+  executionData.setFrom(files(execData))
+
+  reports {
+    html.required = true
+    xml.required = true
+  }
+}
+
+tasks.register("jacocoCoverageGate", JacocoCoverageVerification) {
+  dependsOn "jacocoTestReport"
+  group = "verification"
+  description = "Enforce coverage thresholds on testable native classes"
+
+  def debugTree = fileTree(
+    dir: "${buildDir}/tmp/kotlin-classes/debug",
+    excludes: excludedFromCoverage
+  )
+  def execData = file("${buildDir}/jacoco/testDebugUnitTest.exec")
+
+  classDirectories.setFrom(debugTree)
+  executionData.setFrom(files(execData))
+
+  violationRules {
+    rule {
+      element = "CLASS"
+      includes = ["com.bundledrop.BundleDropOtaResolver"]
+      limit { counter = "LINE";   minimum = 0.90 }
+      limit { counter = "BRANCH"; minimum = 0.85 }
+    }
+    rule {
+      element = "CLASS"
+      includes = ["com.bundledrop.BundleDropStartupRecoveryController"]
+      limit { counter = "LINE";   minimum = 0.90 }
+      limit { counter = "BRANCH"; minimum = 0.70 }
+    }
+    rule {
+      element = "CLASS"
+      includes = ["com.bundledrop.BundleDropFileOps"]
+      limit { counter = "LINE";   minimum = 0.55 }
+      limit { counter = "BRANCH"; minimum = 0.55 }
+    }
+  }
+}

@@ -5,7 +5,7 @@ tests, and implementation changes are welcome.
 
 ## Before You Start
 
-- Use Node.js 22.13.0 for development, matching `.nvmrc`. The package requires
+- Use Node.js 24.15.0 for development, matching `.nvmrc`. The package requires
   Node.js 20.19.4 or newer.
 - Search existing issues before opening a new one.
 - Use [GitHub Discussions](https://github.com/GFean/react-native-bundle-drop/discussions)
@@ -39,6 +39,10 @@ yarn verify:release
 release gate when your change affects native integration, OTA resolution, install,
 apply, rollback, runtime identity, or package contents. Do not lower coverage
 thresholds to make a change pass.
+
+After building, use `yarn package:build <destination>` to create the consumer
+tarball used by CI and the release workflow. To check an existing tarball, pass
+its path to `yarn test:cli:compat` and `yarn test:types:consumer`.
 
 ## Pull Requests
 

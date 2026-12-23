@@ -4,16 +4,28 @@ import {
 } from '../bundleInfo';
 import type { BundleListItem, UpdateCheckResponse } from '../api/types';
 import { BUNDLE_DROP_ROOT, config as projectConfig, defaultChannel } from '../context';
-import { cleanOrphanedTempZips } from '../fs/fsUtils';
 import { isRuntimeDeliveryConfigured } from '../loadConfig';
+import { normalizeProjectChannel } from '../projectStartupOptions';
 import {
   getDownloadedBundlePathNative,
+  getStartupRecoverySelectedHashNative,
   isBundleDropNativeAvailable,
   isExpoOtaStartupEnabledNative,
   restartReactNativeNative,
   setOtaEnabledNative,
   warnIfStartupRecoveryUnavailableNative,
 } from '../native/bundleDropNative';
+import {
+  configureOtaSessionNative,
+  hasNativeOtaPipeline,
+  NATIVE_OTA_CAPABILITY_WARNING,
+  readStagedOtaUpdateNative,
+  setOtaSessionChannelNative,
+  setStartupChannelOverrideNative,
+  subscribeOtaProgressNative,
+  type OtaProgress,
+  type OtaSession,
+} from '../native/ota';
 import { readCurrentBundleHash } from '../fs/bundlePointer';
 import type { DownloadUpdateResult } from '../manager/downloadAndInstall';
 import {
@@ -56,6 +68,7 @@ import {
 
 const DEFAULT_STATUS = 'Click the button to check for updates';
 const DISABLED_STATUS = 'BundleDrop is disabled';
+const NATIVE_OTA_UNAVAILABLE_STATUS = 'BundleDrop requires a matching native rebuild';
 const EXPO_DEVELOPMENT_FALLBACK_WARNING =
   '[BundleDrop] OTA startup is unavailable in this Expo runtime. ' +
   'Expo Go and standard Debug/development-client builds keep Metro priority, so OTA features are disabled. ' +
@@ -95,7 +108,14 @@ let startupPromise: Promise<void> | null = null;
 let localStartupPromise: Promise<LocalStartupState> | null = null;
 let runtimeRestartRequested = false;
 let activeBundleInfoForObservability: BundleInfo | null = null;
-let nativeOtaEnabledPromise: Promise<void> = Promise.resolve();
+let nativeOtaSession: Promise<OtaSession> | null = null;
+let nativeSessionChanges: Promise<void> = Promise.resolve();
+let startupOverrideRollbackCleanupPending = false;
+let otaProgressSubscription: ReturnType<typeof subscribeOtaProgressNative>;
+let nativeStartupPhase: UpdatePhase = 'idle';
+let nativeStartupSessionReady = false;
+let startupProgressBeforeSession: OtaProgress | undefined;
+let bridgeStatusHandler: StatusHandler | undefined;
 let hasWarnedAboutExpoDevelopmentFallback = false;
 let snapshot: BundleDropRuntimeSnapshot = {
   status: DISABLED_STATUS,
@@ -123,9 +143,9 @@ function patchSnapshot(partial: Partial<BundleDropRuntimeSnapshot>) {
   emitChange();
 }
 
-function setDisabledSnapshot(channelName = snapshot.channelName) {
+function setDisabledSnapshot(channelName = snapshot.channelName, status = DISABLED_STATUS) {
   patchSnapshot({
-    status: DISABLED_STATUS,
+    status,
     isBusy: false,
     updatePhase: 'idle',
     isEnabled: false,
@@ -143,18 +163,12 @@ function emitStatus(status: string, extraStatusHandler?: StatusHandler) {
   extraStatusHandler?.(status);
 }
 
-function emitDisabledStatus(extraStatusHandler?: StatusHandler, channelName?: string): string {
-  setDisabledSnapshot(channelName);
-  getBundleDropRuntimeConfig()?.onStatusUpdate?.(DISABLED_STATUS);
-  extraStatusHandler?.(DISABLED_STATUS);
-  return DISABLED_STATUS;
-}
-
 function getConfiguredRuntime(extraStatusHandler?: StatusHandler) {
   const runtime = getBundleDropRuntimeConfigOrWarn();
 
   if (!runtime) {
-    emitDisabledStatus(extraStatusHandler);
+    setDisabledSnapshot();
+    extraStatusHandler?.(DISABLED_STATUS);
     return null;
   }
 
@@ -163,13 +177,12 @@ function getConfiguredRuntime(extraStatusHandler?: StatusHandler) {
 
 function getEnabledRuntime(extraStatusHandler?: StatusHandler) {
   const runtime = getConfiguredRuntime(extraStatusHandler);
-
-  if (!runtime?.enabled) {
-    emitDisabledStatus(extraStatusHandler, runtime?.channelName);
-    return null;
-  }
-
-  return runtime;
+  if (!runtime) return null;
+  if (runtime.enabled && hasNativeOtaPipeline) return runtime;
+  setDisabledSnapshot(runtime.channelName, runtime.enabled ? NATIVE_OTA_UNAVAILABLE_STATUS : DISABLED_STATUS);
+  runtime.onStatusUpdate?.(snapshot.status);
+  extraStatusHandler?.(snapshot.status);
+  return null;
 }
 
 function isSameStatus(current: string | undefined, next: string | undefined): boolean {
@@ -196,6 +209,8 @@ function getCheckStatus(response: UpdateCheckResponse | null): string {
     return '⛔️ No compatible update for this binary';
   }
   if (response.action === 'NOOP') {
+    const edgeStatus = getEdgeDecisionStatus(response.reason);
+    if (edgeStatus) return edgeStatus;
     return '✅ You have the latest version';
   }
   return response.bundleVersion
@@ -203,8 +218,21 @@ function getCheckStatus(response: UpdateCheckResponse | null): string {
     : '⬇️ Update available';
 }
 
+function getEdgeDecisionStatus(reason?: string): string | undefined {
+  switch (reason) {
+    case 'EDGE_GENERATION_UNAVAILABLE':
+    case 'EDGE_MANIFEST_UNAVAILABLE':
+      return '⏳ Update check deferred';
+    case 'INVALID_CHANNEL':
+      return '⚠️ Bundle Drop channel is invalid';
+  }
+}
+
 function getDownloadStatus(result: DownloadUpdateResult): string | undefined {
+  if (result.status === 'disabled') return DISABLED_STATUS;
   if (result.status === 'upToDate') {
+    const edgeStatus = getEdgeDecisionStatus(result.reason);
+    if (edgeStatus) return edgeStatus;
     return result.skippedFailedBundle
       ? '✅ Current bundle retained; requested update previously failed on this device'
       : '✅ You have the latest version';
@@ -237,9 +265,62 @@ function requestRuntimeRestart() {
   restartReactNativeNative();
 }
 
-function checkChannelForUpdate(...args: Parameters<typeof checkForUpdateInternal>) {
+function queueNativeSessionChange<T>(change: () => Promise<T>): Promise<T> {
+  const result = nativeSessionChanges.catch(() => {}).then(change);
+  nativeSessionChanges = result.then(() => {});
+  // Channel setters can have sync callers. An OTA action still sees this rejection.
+  void nativeSessionChanges.catch(() => {});
+  return result;
+}
+
+function listenForNativeOtaProgress() {
+  otaProgressSubscription ??= subscribeOtaProgressNative(onNativeOtaProgress);
+}
+
+function onNativeOtaProgress(progress: OtaProgress): void {
+  const { phase, status, channelName, source } = progress;
+  const runtime = getBundleDropRuntimeConfig();
+  if (!runtime?.enabled) return;
+  if (source === 'startup' && !nativeStartupSessionReady) {
+    startupProgressBeforeSession = progress;
+    return;
+  }
+  if (channelName && channelName !== runtime.channelName) return;
+  if (source === 'startup') {
+    nativeStartupPhase = phase;
+    if (updateFlowActive) return;
+    patchSnapshot({ updatePhase: phase, isBusy: phase !== 'idle' });
+    if (status) emitStatus(status);
+    if (phase === 'idle') void refreshState().catch(logStateRefreshFailure);
+  } else if (updateFlowActive && phase !== 'idle') {
+    patchSnapshot({ updatePhase: phase });
+    if (status) bridgeStatusHandler?.(status);
+  }
+}
+
+function logStateRefreshFailure(error: unknown): void {
+  console.warn('⚠️ Failed to refresh BundleDrop update state:', error);
+}
+
+async function withOtaProgress<T>(onStatusUpdate: StatusHandler | undefined, run: () => Promise<T>): Promise<T> {
+  bridgeStatusHandler = onStatusUpdate;
+  try {
+    return await run();
+  } finally {
+    bridgeStatusHandler = undefined;
+  }
+}
+
+function checkChannelForUpdate(channelName: string, onStatusUpdate?: StatusHandler, automatic = false) {
   patchSnapshot({ updatePhase: 'checking' });
-  return checkForUpdateInternal(...args);
+  return withOtaProgress(onStatusUpdate, () => checkForUpdateInternal(channelName, onStatusUpdate, automatic));
+}
+
+function stageUpdate(channelName: string, onStatusUpdate: StatusHandler, decision?: UpdateCheckResponse, automatic = false) {
+  return withOtaProgress(onStatusUpdate, () => downloadUpdateInternal(
+    { channelName, onDownloadStart: startDownloading, ...(decision ? { decision } : {}), ...(automatic ? { automatic } : {}) },
+    onStatusUpdate,
+  ));
 }
 
 function startDownloading() {
@@ -250,7 +331,7 @@ function startApplying() {
   patchSnapshot({ updatePhase: 'applying' });
 }
 
-function applyStagedBundle(onStatusUpdate: StatusHandler) {
+function applyStagedBundle(onStatusUpdate: StatusHandler): Promise<ApplyUpdateResult> {
   return applyUpdateInternal(onStatusUpdate, () => {
     runtimeRestartRequested = true;
   }, startApplying);
@@ -322,7 +403,13 @@ async function refreshState(cached?: {
   bundleInfo?: BundleInfo | null;
   bundlePath?: string | null;
 }) {
-  const state = await getUpdateStateInternal(cached);
+  const [active, staged] = await Promise.all([
+    getUpdateStateInternal(cached),
+    readStagedOtaUpdateNative(),
+  ]);
+  const state = staged
+    ? { hasBundle: true, info: staged.info, pendingApply: true }
+    : { ...active, info: active.hasBundle ? active.info : null };
   const intent = await readPendingRollback();
   const pendingRollback = !!intent &&
     await isPendingRollbackCurrent(intent, assertBundleDropInitialized().channelName);
@@ -350,12 +437,13 @@ async function withBusy<T>(fn: () => Promise<T>): Promise<T> {
     return result;
   } finally {
     updateFlowActive = false;
-    patchSnapshot({ isBusy: false, updatePhase: 'idle' });
+    patchSnapshot({ isBusy: nativeStartupPhase !== 'idle', updatePhase: nativeStartupPhase });
   }
 }
 
 async function waitForStartupIfNeeded(): Promise<void> {
   await startupPromise;
+  await nativeSessionChanges;
 }
 
 async function waitForLocalStartupIfNeeded(): Promise<void> {
@@ -366,11 +454,19 @@ async function waitForLocalStartupIfNeeded(): Promise<void> {
   }
 }
 
-async function runLocalStartupFlow(): Promise<LocalStartupState> {
+async function runLocalStartupFlow(localVerificationDeferred?: boolean): Promise<LocalStartupState> {
+  if (localVerificationDeferred) {
+    await refreshState({ bundleInfo: null, bundlePath: null });
+    return { bundlePath: null };
+  }
+  const selectedHash = getStartupRecoverySelectedHashNative();
+  const selectedPath = selectedHash === undefined
+    ? getDownloadedBundlePathNative()
+    : Promise.resolve(selectedHash && `${BUNDLE_DROP_ROOT}/bundles/${selectedHash}/main.jsbundle`);
   const [bundleInfo, bundlePath, currentHash, recoveryState] = await Promise.all([
     readBundleInfo(),
-    getDownloadedBundlePathNative(),
-    readCurrentBundleHash(),
+    selectedPath,
+    selectedHash === undefined ? readCurrentBundleHash() : Promise.resolve(selectedHash),
     readStartupRecoveryState(),
   ]);
 
@@ -393,20 +489,31 @@ async function runLocalStartupFlow(): Promise<LocalStartupState> {
 }
 
 async function runStartupFlow() {
-  const runtime = assertBundleDropInitialized();
   const statusCb: StatusHandler = status => emitStatus(status);
 
-  void cleanOrphanedTempZips(`${BUNDLE_DROP_ROOT}/bundles`);
-
   localStartupPromise = (async () => {
-    await nativeOtaEnabledPromise;
-    return runLocalStartupFlow();
+    const session = await nativeOtaSession;
+    if (session?.startupPending) {
+      nativeStartupPhase = session.startupPhase ?? 'checking';
+    }
+    if (session?.startupChannel) {
+      const runtime = setBundleDropChannel(session.startupChannel);
+      patchSnapshot({ channelName: runtime.channelName });
+    }
+    nativeStartupSessionReady = true;
+    if (startupProgressBeforeSession) {
+      onNativeOtaProgress(startupProgressBeforeSession);
+      startupProgressBeforeSession = undefined;
+    }
+    return runLocalStartupFlow(session?.startupLocalVerificationDeferred);
   })();
   const { bundlePath } = await localStartupPromise;
+  if ((await nativeOtaSession)?.startupCheckOwned) return;
 
+  const runtime = assertBundleDropInitialized();
   const pendingState = await refreshState({ bundlePath });
 
-  if (pendingState.pendingApply && !pendingState.pendingRollback) {
+  if (pendingState.pendingApply && !pendingState.pendingRollback && !runtime.checkOnly) {
     if (runtime.policy === 'immediate') {
       emitStatus('♻️ Applying previously downloaded update...');
       const applied = await applyStagedBundle(statusCb);
@@ -425,7 +532,7 @@ async function runStartupFlow() {
     return;
   }
 
-  const decision = await checkChannelForUpdate(runtime.channelName, statusCb);
+  const decision = await checkChannelForUpdate(runtime.channelName, statusCb, runtime.policy !== 'manual');
   const finalStatus = getCheckStatus(decision);
   if (!isSameStatus(snapshot.status, finalStatus)) {
     emitStatus(finalStatus);
@@ -455,28 +562,7 @@ async function runStartupFlow() {
     return;
   }
 
-  const resolvedTarget = {
-    hash: decision.hash,
-    downloadUrl,
-    bundleVersion: decision.bundleVersion,
-    version: decision.version,
-    runtimeVersion: decision.runtimeVersion,
-    manifestUrl: decision.manifestUrl,
-    mode: decision.mode,
-    baseHash: decision.baseHash,
-    patchSet: decision.patchSet,
-    fallback: decision.fallback,
-    ...(decision.runtimeDelivery ? { runtimeDelivery: decision.runtimeDelivery } : {}),
-  };
-
-  const downloadResult = await downloadUpdateInternal(
-    {
-      channelName: runtime.channelName,
-      onDownloadStart: startDownloading,
-      resolvedTarget,
-    },
-    statusCb,
-  );
+  const downloadResult = await stageUpdate(runtime.channelName, statusCb, decision, true);
 
   if (downloadResult.status === 'rollback') {
     emitStatus('↩️ Server requested rollback...');
@@ -529,7 +615,9 @@ export function initBundleDrop(options: BundleDropInitOptions): void {
   const useExpoDevelopmentFallback =
     options.enabled !== false &&
     projectConfig.projectType === 'expo' &&
-    (!isBundleDropNativeAvailable() || !isExpoOtaStartupEnabledNative());
+    ((typeof __DEV__ !== 'undefined' && __DEV__) ||
+      (isBundleDropNativeAvailable() && hasNativeOtaPipeline)) &&
+    !isExpoOtaStartupEnabledNative();
 
   if (useExpoDevelopmentFallback && !hasWarnedAboutExpoDevelopmentFallback) {
     hasWarnedAboutExpoDevelopmentFallback = true;
@@ -542,27 +630,38 @@ export function initBundleDrop(options: BundleDropInitOptions): void {
   if (!alreadyInitialized) {
     runtimeRestartRequested = false;
     activeBundleInfoForObservability = null;
-    if (config.enabled) {
+    if (config.enabled && hasNativeOtaPipeline) {
       warnIfStartupRecoveryUnavailableNative();
     }
   }
 
   // Explicit app enablement persists across cold starts. Implicit Expo Debug
   // suppression is local to this process and must not disable the Release app.
-  if (!useExpoDevelopmentFallback) {
-    nativeOtaEnabledPromise = setOtaEnabledNative(config.enabled);
+  if (!useExpoDevelopmentFallback && !alreadyInitialized) {
+    if (hasNativeOtaPipeline) {
+      const explicitChannel = normalizeProjectChannel(options.channelName) !== null;
+      listenForNativeOtaProgress();
+      nativeOtaSession = queueNativeSessionChange(() => configureOtaSessionNative({
+        channelName: config.channelName,
+        explicitChannel,
+        enabled: config.enabled,
+      })).then(session => explicitChannel ? { ...session, startupChannel: undefined } : session);
+      void nativeOtaSession.catch(logStateRefreshFailure);
+    } else if (config.enabled) {
+      console.warn(NATIVE_OTA_CAPABILITY_WARNING);
+    } else {
+      void setOtaEnabledNative(false);
+    }
   }
 
-  patchSnapshot({
-    channelName: config.channelName,
-    isEnabled: config.enabled,
-  });
-
-  if (!config.enabled) {
-    setDisabledSnapshot(config.channelName);
+  if (!config.enabled || !hasNativeOtaPipeline) {
+    const status = config.enabled ? NATIVE_OTA_UNAVAILABLE_STATUS : DISABLED_STATUS;
+    setDisabledSnapshot(config.channelName, status);
+    if (config.enabled) config.onStatusUpdate?.(status);
     return;
   }
 
+  patchSnapshot({ channelName: config.channelName, isEnabled: true });
   if (!alreadyInitialized) {
     patchSnapshot({ status: DEFAULT_STATUS });
     void ensureStartupFlow();
@@ -584,11 +683,46 @@ export function setChannel(channelName: string): void {
   }
 
   const nextRuntime = setBundleDropChannel(channelName);
+  if (nativeOtaSession && nextRuntime.channelName !== runtime.channelName) {
+    nativeStartupPhase = 'idle';
+    void queueNativeSessionChange(async () => {
+      await setOtaSessionChannelNative(nextRuntime.channelName);
+      await clearPendingRollback();
+      startupOverrideRollbackCleanupPending = false;
+    }).then(
+      () => nextRuntime.enabled ? refreshState() : undefined,
+      logStateRefreshFailure,
+    ).catch(logStateRefreshFailure);
+  }
   patchSnapshot({
     channelName: nextRuntime.channelName,
-    isEnabled: nextRuntime.enabled,
-    status: nextRuntime.enabled ? DEFAULT_STATUS : DISABLED_STATUS,
+    isEnabled: nextRuntime.enabled && hasNativeOtaPipeline,
+    status: nextRuntime.enabled
+      ? hasNativeOtaPipeline ? DEFAULT_STATUS : NATIVE_OTA_UNAVAILABLE_STATUS
+      : DISABLED_STATUS,
+    ...(hasNativeOtaPipeline ? { isBusy: false, updatePhase: 'idle' } : {}),
   });
+}
+
+/**
+ * Save an explicit OTA channel for later native launches, or clear it with null.
+ * Clearing an override restores the configured native channel and launch policy.
+ * If no explicit override is saved, null leaves the startup scope unchanged.
+ */
+export async function setStartupChannelOverride(channelName: string | null): Promise<void> {
+  const normalized = normalizeProjectChannel(channelName);
+  if (channelName !== null && normalized === null) {
+    throw new Error('BundleDrop.setStartupChannelOverride(...) requires a non-empty channel name or null.');
+  }
+  const changed = await queueNativeSessionChange(async () => {
+    const overrideChanged = await setStartupChannelOverrideNative(normalized);
+    if (normalized === null && !overrideChanged && !startupOverrideRollbackCleanupPending) return false;
+    startupOverrideRollbackCleanupPending = true;
+    await clearPendingRollback();
+    startupOverrideRollbackCleanupPending = false;
+    return true;
+  });
+  if (changed && getBundleDropRuntimeConfig()?.enabled) await refreshState();
 }
 
 /**
@@ -619,12 +753,12 @@ export function isUpdateFlowActive(): boolean {
 export async function checkLatest(extraStatusHandler?: StatusHandler): Promise<CheckLatestResult> {
   const runtime = getEnabledRuntime(extraStatusHandler);
   if (!runtime) {
-    return { response: null, status: DISABLED_STATUS };
+    return { response: null, status: snapshot.status };
   }
   await waitForStartupIfNeeded();
 
   return withBusy(async () => {
-    const response = await checkChannelForUpdate(runtime.channelName, status =>
+    const response = await checkChannelForUpdate(assertBundleDropInitialized().channelName, status =>
       emitStatus(status, extraStatusHandler)
     );
     const status = getCheckStatus(response);
@@ -641,16 +775,15 @@ export async function checkLatest(extraStatusHandler?: StatusHandler): Promise<C
 export async function downloadAndStage(extraStatusHandler?: StatusHandler): Promise<DownloadAndStageResult> {
   const runtime = getEnabledRuntime(extraStatusHandler);
   if (!runtime) {
-    return { result: { status: 'disabled' }, status: DISABLED_STATUS };
+    return { result: { status: 'disabled' }, status: snapshot.status };
   }
   await waitForStartupIfNeeded();
 
   return withBusy(async () => {
     patchSnapshot({ updatePhase: 'checking' });
-    const downloadResult = await downloadUpdateInternal(
-      { channelName: runtime.channelName, onDownloadStart: startDownloading },
-      status => emitStatus(status, extraStatusHandler),
-    );
+    const { channelName } = assertBundleDropInitialized();
+    const statusHandler = (status: string) => emitStatus(status, extraStatusHandler);
+    const downloadResult = await stageUpdate(channelName, statusHandler);
     const result = await handleDownloadRollback(downloadResult);
     const status = getDownloadStatus(result);
     if (status) {
@@ -667,10 +800,9 @@ export async function applyDownloadedUpdate(
   extraStatusHandler?: StatusHandler,
 ): Promise<ApplyAndRefreshResult> {
   if (!getEnabledRuntime(extraStatusHandler)) {
-    return { result: { status: 'disabled' }, status: DISABLED_STATUS };
+    return { result: { status: 'disabled' }, status: snapshot.status };
   }
   await waitForStartupIfNeeded();
-  await nativeOtaEnabledPromise;
 
   return withBusy(async () => {
     const result = await applyPendingRollback() ?? await applyStagedBundle(
@@ -688,8 +820,8 @@ export async function applyDownloadedUpdate(
  * Mark the currently running OTA candidate healthy for this device.
  */
 export async function reportHealthy(): Promise<void> {
-  const runtime = getEnabledRuntime();
-  if (!runtime) {
+  const runtime = getConfiguredRuntime();
+  if (!runtime?.enabled) {
     return;
   }
   if (runtimeRestartRequested) {
@@ -728,9 +860,10 @@ export async function fetchAvailableBundles(
   }
 
   try {
+    await waitForLocalStartupIfNeeded();
     return await getAvailableBundlesInternal({
       ...options,
-      channelName: options?.channelName ?? runtime.channelName,
+      channelName: options?.channelName ?? assertBundleDropInitialized().channelName,
     });
   } catch (error) {
     emitStatus('⚠️ Unable to fetch bundles.');
@@ -746,7 +879,7 @@ export async function installBundleFromListItem(
 ): Promise<DownloadAndStageResult> {
   const runtime = getEnabledRuntime();
   if (!runtime) {
-    return { result: { status: 'disabled' }, status: DISABLED_STATUS };
+    return { result: { status: 'disabled' }, status: snapshot.status };
   }
   await waitForStartupIfNeeded();
 
@@ -758,7 +891,8 @@ export async function installBundleFromListItem(
   }
 
   return withBusy(async () => {
-    const resolvedDecision = await checkChannelForUpdate(runtime.channelName, emitStatus).catch(
+    const { channelName } = assertBundleDropInitialized();
+    const resolvedDecision = await checkChannelForUpdate(channelName, emitStatus).catch(
       () => null,
     );
     const usesManagedRuntimeDelivery = isRuntimeDeliveryConfigured(projectConfig.runtimeDelivery);
@@ -784,46 +918,17 @@ export async function installBundleFromListItem(
       };
     }
 
-    let result = canUseResolvedTransport
-      ? await downloadUpdateInternal(
-          {
-            channelName: runtime.channelName,
-            onDownloadStart: startDownloading,
-            resolvedTarget: {
-              hash: bundle.hash,
-              downloadUrl:
-                resolvedDecision.mode === 'patch'
-                  ? resolvedDecision.fallback?.downloadUrl ?? downloadUrl
-                  : resolvedDecision.downloadUrl ?? downloadUrl,
-              bundleVersion: resolvedDecision.bundleVersion ?? bundle.bundleVersion,
-              version: resolvedDecision.version ?? bundle.version,
-              runtimeVersion: resolvedDecision.runtimeVersion ?? bundle.runtimeVersion,
-              manifestUrl: resolvedDecision.manifestUrl,
-              mode: resolvedDecision.mode,
-              baseHash: resolvedDecision.baseHash,
-              patchSet: resolvedDecision.patchSet,
-              fallback: resolvedDecision.fallback,
-              ...(resolvedDecision.runtimeDelivery
-                ? { runtimeDelivery: resolvedDecision.runtimeDelivery }
-                : {}),
-            },
-          },
-          emitStatus,
-        )
-      : await installBundleInternal(
-          bundle.hash,
-          downloadUrl,
-          bundle.bundleVersion,
-          bundle.version,
-          bundle.runtimeVersion,
-          {
-            channelName: runtime.channelName,
-            onStatusUpdate: emitStatus,
-            onDownloadStart: startDownloading,
-          },
-        );
-
-    result = await handleDownloadRollback(result);
+    const staged = canUseResolvedTransport
+      ? await stageUpdate(channelName, emitStatus, resolvedDecision)
+      : await withOtaProgress(emitStatus, () => installBundleInternal(
+        bundle.hash,
+        downloadUrl,
+        bundle.bundleVersion,
+        bundle.version,
+        bundle.runtimeVersion,
+        { channelName, onStatusUpdate: emitStatus, onDownloadStart: startDownloading },
+      ));
+    const result = await handleDownloadRollback(staged);
 
     if (result.status === 'staged') {
       const status = `✅ v${bundle.bundleVersion} downloaded. Will apply on next launch or when you call applyUpdate.`;
@@ -993,18 +1098,16 @@ export async function installBundle(
   }
 
   return withBusy(async () => {
-    const downloadResult = await installBundleInternal(
+    const { channelName } = assertBundleDropInitialized();
+    const statusHandler = (status: string) => emitStatus(status, onStatusUpdate);
+    const downloadResult = await withOtaProgress(statusHandler, () => installBundleInternal(
       hash,
       downloadUrl,
       bundleVersion,
       version,
       runtimeVersion,
-      {
-        channelName: runtime.channelName,
-        onStatusUpdate: status => emitStatus(status, onStatusUpdate),
-        onDownloadStart: startDownloading,
-      },
-    );
+      { channelName, onStatusUpdate: statusHandler, onDownloadStart: startDownloading },
+    ));
     const result = await handleDownloadRollback(downloadResult);
 
     const status = getDownloadStatus(result);
@@ -1014,27 +1117,4 @@ export async function installBundle(
 
     return result;
   });
-}
-
-export function resetBundleDropRuntimeServiceForTests() {
-  updateFlowActive = false;
-  startupPromise = null;
-  localStartupPromise = null;
-  activeBundleInfoForObservability = null;
-  snapshot = {
-    status: DISABLED_STATUS,
-    isBusy: false,
-    updatePhase: 'idle',
-    isEnabled: false,
-    channelName: defaultChannel,
-    installedInfo: null,
-    pendingApply: false,
-    hasBundle: false,
-    availableChannels: [],
-  };
-  listeners.clear();
-}
-
-export async function waitForBundleDropStartupForTests(): Promise<void> {
-  await startupPromise;
 }

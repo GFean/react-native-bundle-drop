@@ -64,23 +64,3 @@ export class BundleDropError extends Error {
 export function isBundleDropError(e: unknown): e is BundleDropError {
   return !!e && typeof e === 'object' && (e as any).name === 'BundleDropError';
 }
-
-export type InstallPhase = 'download' | 'install';
-
-export class InstallPhaseError extends Error {
-  phase: InstallPhase;
-  originalCause: unknown;
-  constructor(phase: InstallPhase, cause: unknown, readonly downloadSource?: 'patch-set') {
-    const msg = cause instanceof Error ? cause.message : String(cause);
-    super(msg);
-    this.name = 'InstallPhaseError';
-    this.phase = phase;
-    this.originalCause = cause;
-  }
-}
-
-export function isInstallPhaseError(e: unknown): e is InstallPhaseError {
-  return !!e && typeof e === 'object' &&
-    (e as any).name === 'InstallPhaseError' &&
-    typeof (e as any).phase === 'string';
-}

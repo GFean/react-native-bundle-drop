@@ -27,7 +27,7 @@ jobs:
           ref: ${{ github.event.release.tag_name || github.sha }}
 
       - name: Set up Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: .nvmrc
 
@@ -67,23 +67,7 @@ jobs:
       - name: Create and inspect the npm package
         id: package
         run: |
-          pack_output="$(npm pack --json)"
-          printf '%s\n' "$pack_output"
-          tarball="$(PACK_OUTPUT="$pack_output" node <<'NODE'
-          const output = process.env.PACK_OUTPUT || '';
-          const finalArrayStart = output.lastIndexOf('\n[');
-          const jsonStart = finalArrayStart >= 0 ? finalArrayStart + 1 : output.indexOf('[');
-          const jsonEnd = output.lastIndexOf(']');
-          if (jsonStart < 0 || jsonEnd < jsonStart) {
-            throw new Error('npm pack did not return a JSON result.');
-          }
-          const [result] = JSON.parse(output.slice(jsonStart, jsonEnd + 1));
-          if (!result?.filename) {
-            throw new Error('npm pack did not report a tarball filename.');
-          }
-          process.stdout.write(result.filename);
-          NODE
-          )"
+          tarball="$(yarn package:build "$RUNNER_TEMP/verified-npm-package")"
           node scripts/inspect-package-tarball.cjs "$tarball"
           shasum -a 256 "$tarball" > "$tarball.sha256"
           printf 'tarball=%s\n' "$tarball" >> "$GITHUB_OUTPUT"
@@ -121,7 +105,7 @@ jobs:
           ref: ${{ github.event.release.tag_name }}
 
       - name: Set up trusted publishing runtime
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24.19.0
           registry-url: https://registry.npmjs.org

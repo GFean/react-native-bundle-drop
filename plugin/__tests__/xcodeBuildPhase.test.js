@@ -32,6 +32,8 @@ function makeProject() {
 test('adds the iOS receipt phase exactly once and leaves it last', () => {
   const project = makeProject();
   ensureBundleDropBuildPhase(project);
+  const receiptPhase = project.hash.project.objects.PBXShellScriptBuildPhase.BUNDLE_DROP_PHASE;
+  assert.deepEqual(receiptPhase.inputPaths, ['"$(TARGET_BUILD_DIR)/$(INFOPLIST_PATH)"']);
   project.hash.project.objects.PBXShellScriptBuildPhase.BUNDLE_DROP_PHASE.shellScript = 'stale';
   project.target.buildPhases.push({ value: 'LATER_PHASE' });
   ensureBundleDropBuildPhase(project);
@@ -50,10 +52,26 @@ test('adds the iOS receipt phase exactly once and leaves it last', () => {
   );
 });
 
+test('adds the processed Info.plist to an existing phase without replacing other inputs or duplicating it on prebuild', () => {
+  const project = makeProject();
+  project.addBuildPhase([], 'PBXShellScriptBuildPhase', PHASE_NAME, 'TARGET', {
+    inputPaths: ['"$(SRCROOT)/other input"'],
+  });
+  ensureBundleDropBuildPhase(project);
+  ensureBundleDropBuildPhase(project);
+  const phase = project.hash.project.objects.PBXShellScriptBuildPhase.BUNDLE_DROP_PHASE;
+  assert.deepEqual(phase.inputPaths, [
+    '"$(SRCROOT)/other input"',
+    '"$(TARGET_BUILD_DIR)/$(INFOPLIST_PATH)"',
+  ]);
+});
+
 test('uses quoted Xcode paths and never patches generated application sources', () => {
   assert.match(SHELL_SCRIPT, /ENABLE_TESTABILITY/);
   assert.match(SHELL_SCRIPT, /"\$PROJECT_DIR\/\.\."/);
   assert.match(SHELL_SCRIPT, /"\$TARGET_BUILD_DIR\/\$WRAPPER_NAME"/);
+  assert.match(SHELL_SCRIPT, /native\/write-startup-config\.js/);
+  assert.match(SHELL_SCRIPT, /"\$TARGET_BUILD_DIR\/\$WRAPPER_NAME\/bundle-drop-startup-config\.json"/);
   assert.doesNotMatch(SHELL_SCRIPT, /MARKETING_VERSION|CURRENT_PROJECT_VERSION/);
   assert.doesNotMatch(SHELL_SCRIPT, /AppDelegate|MainApplication/);
   assert.doesNotMatch(SHELL_SCRIPT, /write-runtime-identity|bundle-drop-build-identity/);
@@ -84,6 +102,7 @@ test('Expo Android target embeds identity before signing and proves the packaged
 
   assert.match(appPlugin, /generateBundleDrop\$\{capitalizedVariant\}BuildIdentity/);
   assert.match(appPlugin, /variant\.sources\.assets\.addGeneratedSourceDirectory/);
+  assert.match(appPlugin, /lib\/CLI\/scripts\/native\/write-startup-config\.js/);
   assert.match(appPlugin, /selector\(\)\.withBuildType\('release'\)/);
   assert.match(gradle, /plugins\.withId\("com\.android\.application"\)/);
   assert.match(gradle, /task\.doLast/);

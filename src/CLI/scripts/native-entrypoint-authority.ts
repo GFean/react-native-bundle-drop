@@ -10,7 +10,7 @@ export type NativeEntrypointPlatform = 'android' | 'ios';
 
 const toPosix = (filePath: string) => filePath.split(path.sep).join('/');
 
-const maskXmlComments = (source: string) => {
+export const maskXmlComments = (source: string) => {
   let masked = '';
   let cursor = 0;
 
@@ -41,7 +41,7 @@ const androidEntrypointClass = (relativePath: string, content: string) => {
   return packageName ? `${packageName}.MainApplication` : 'MainApplication';
 };
 
-const androidManifestFiles = (projectRoot: string) => {
+export const listAndroidManifestFiles = (projectRoot: string) => {
   const sourceRoot = path.join(projectRoot, 'android/app/src');
   let sourceSets: string[];
   try {
@@ -83,7 +83,7 @@ const androidAuthorityIssue = (projectRoot: string, entrypoint: string): string 
   const entrypointFile = inspectProjectFile(projectRoot, entrypoint);
   if (!entrypointFile.exists) return `Android application entrypoint is missing: ${entrypoint}`;
   const entrypointClass = androidEntrypointClass(entrypoint, entrypointFile.content);
-  const manifests = androidManifestFiles(projectRoot);
+  const manifests = listAndroidManifestFiles(projectRoot);
   const mainManifest = 'android/app/src/main/AndroidManifest.xml';
   if (!manifests.includes(mainManifest)) {
     return 'The main AndroidManifest.xml is missing; application startup authority is unknown.';

@@ -1,6 +1,12 @@
 import './bootstrap';
 
-import { getChannelName, initBundleDrop, reportHealthy, setChannel } from './runtime/service';
+import {
+  getChannelName,
+  initBundleDrop,
+  reportHealthy,
+  setChannel,
+  setStartupChannelOverride,
+} from './runtime/service';
 
 export { getAvailableChannels, checkForUpdate, getInstalledBundleInfo, getObservabilityContext, getAvailableBundles } from './runtime/service';
 export type { ObservabilityContext } from './runtime/service';
@@ -49,6 +55,12 @@ export const BundleDrop = {
   init: initBundleDrop,
   /** Change the active runtime channel used by singleton OTA actions. */
   setChannel,
+  /**
+   * Set the channel for future native launches. Pass `null` to clear a saved override.
+   * Clearing leaves the current JavaScript session channel unchanged and preserves
+   * any independent suspension from conflicting explicit initialization.
+   */
+  setStartupChannelOverride,
   /** Read the currently active runtime channel. */
   getChannelName,
   /** Mark the currently running OTA candidate healthy for this device. */

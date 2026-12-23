@@ -508,38 +508,27 @@ describe('CLI/scripts/upload-cli', () => {
     expect(displayed).toContain(path.join(artifactDir, 'main.jsbundle.map'));
   });
 
-  it('links an exact staging API upload to the staging project page with encoded slugs', async () => {
-    const dashboardUrl =
-      'https://develop.bundle-drop-web.pages.dev/organizations/alpha%20org/projects/demo%2Fapp';
-    prepareAndroidUpload('https://api-staging.bundledrop.app', 'alpha org', 'demo/app');
+  it('uploads to a configured staging server and reports that its dashboard is unavailable', async () => {
+    const serverUrl = 'https://api-staging.example.test';
+    prepareAndroidUpload(serverUrl, 'alpha org', 'demo/app');
 
     await upload('android', { version: '1.2.3', channel: 'develop', token: 'token' });
 
     const result = JSON.parse(fs.readFileSync(path.join(distDir, 'bundle-drop-result.json'), 'utf8'));
-    expect(result.dashboardUrl).toBe(dashboardUrl);
-    expect(result.serverUrl).toBe('https://api-staging.bundledrop.app');
-    expect(consoleLogSpy.mock.calls.flat().join(' ')).toContain(result.dashboardUrl);
+    expect(result.dashboardUrl).toBeNull();
+    expect(result.serverUrl).toBe(serverUrl);
+    expect(mockAxiosNodePost.mock.calls[0][0]).toMatch(/^https:\/\/api-staging\.example\.test\//);
+    expect(consoleLogSpy.mock.calls.flat().join(' ')).toContain('Dashboard: unavailable for this server');
   });
 
-  it('links staging uploads without a configured dashboard URL', async () => {
-    prepareAndroidUpload('https://api-staging.bundledrop.app');
+  it('links the default API upload to the production project page with encoded slugs', async () => {
+    prepareAndroidUpload('https://api.bundledrop.app', 'alpha org', 'demo/app');
 
     await upload('android', { version: '1.2.3', channel: 'develop', token: 'token' });
 
     const result = JSON.parse(fs.readFileSync(path.join(distDir, 'bundle-drop-result.json'), 'utf8'));
     expect(result.dashboardUrl).toBe(
-      'https://develop.bundle-drop-web.pages.dev/organizations/alpha-org/projects/demo-app',
-    );
-  });
-
-  it('links an exact production API upload to the production project page', async () => {
-    prepareAndroidUpload('https://api.bundledrop.app');
-
-    await upload('android', { version: '1.2.3', channel: 'develop', token: 'token' });
-
-    const result = JSON.parse(fs.readFileSync(path.join(distDir, 'bundle-drop-result.json'), 'utf8'));
-    expect(result.dashboardUrl).toBe(
-      'https://developer.bundledrop.app/organizations/alpha-org/projects/demo-app',
+      'https://developer.bundledrop.app/organizations/alpha%20org/projects/demo%2Fapp',
     );
     expect(result.serverUrl).toBe('https://api.bundledrop.app');
     expect(consoleLogSpy.mock.calls.flat().join(' ')).toContain(result.dashboardUrl);
@@ -557,6 +546,7 @@ describe('CLI/scripts/upload-cli', () => {
 
     const result = JSON.parse(fs.readFileSync(path.join(distDir, 'bundle-drop-result.json'), 'utf8'));
     expect(result.dashboardUrl).toBeNull();
+    expect(consoleLogSpy.mock.calls.flat().join(' ')).toContain('Dashboard: unavailable for this server');
     expect(consoleLogSpy.mock.calls.flat().join(' ')).not.toContain('developer.bundledrop.app');
   });
 

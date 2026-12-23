@@ -36,6 +36,7 @@ bundle_drop_native_runtime_identity_resource = lambda do
     "bundle-drop-build-identity.json"
   )
   output_path = File.join(package_root, resource_path)
+  startup_resource_path = File.join(File.dirname(resource_path), "bundle-drop-startup-config.json")
 
   if File.file?(config_path)
     stdout, stderr, status = Open3.capture3(
@@ -70,7 +71,21 @@ bundle_drop_native_runtime_identity_resource = lambda do
       }) + "\n"
     )
   end
-  { :resource_path => resource_path, :project_relative_root => project_relative_root }
+  startup_writer_path = File.join(File.dirname(writer_path), "write-startup-config.js")
+  _, stderr, startup_status = Open3.capture3(
+    ENV.fetch("NODE_BINARY", "node"),
+    startup_writer_path,
+    "--project-root", project_root,
+    "--output", File.join(package_root, startup_resource_path)
+  )
+  unless startup_status.success?
+    raise Pod::Informative, "Bundle Drop could not prepare the iOS startup config: #{stderr.strip}"
+  end
+  {
+    :resource_path => resource_path,
+    :startup_resource_path => startup_resource_path,
+    :project_relative_root => project_relative_root
+  }
 end
 
 package = JSON.parse(File.read(File.join(__dir__, "package.json")))
@@ -89,8 +104,11 @@ Pod::Spec.new do |s|
   s.source       = { :git => ".git", :tag => "#{s.version}" }
 
   s.source_files = "ios/**/*.{h,m,mm,swift}", "third_party/xdelta/**/*.{c,h}"
-  s.resources = native_runtime_identity[:resource_path] if native_runtime_identity
   if native_runtime_identity
+    s.resources = [
+      native_runtime_identity[:resource_path],
+      native_runtime_identity[:startup_resource_path]
+    ]
     # Intentionally omit output files so Xcode reruns this when a bare app builds,
     # even when CocoaPods has not been reinstalled since its config changed.
     s.script_phase = {
@@ -105,6 +123,10 @@ package_root="$(cd "${PODS_TARGET_SRCROOT:?CocoaPods package root is missing}" &
   --project-root "$package_root"/#{Shellwords.escape(native_runtime_identity[:project_relative_root])} \
   --platform ios \
   --output "$package_root"/#{Shellwords.escape(native_runtime_identity[:resource_path])}
+"${NODE_BINARY:-node}" \
+  "$package_root/lib/CLI/scripts/native/write-startup-config.js" \
+  --project-root "$package_root"/#{Shellwords.escape(native_runtime_identity[:project_relative_root])} \
+  --output "$package_root"/#{Shellwords.escape(native_runtime_identity[:startup_resource_path])}
 SCRIPT
     }
   end

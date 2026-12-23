@@ -36,6 +36,13 @@ let package = Package(
         "BundleDropBundleVerifier.swift",
         "BundleDropFileOps.swift",
         "BundleDropRuntimeCrypto.swift",
+        "BundleDropOtaConfiguration.swift",
+        "BundleDropOtaDelivery.swift",
+        "BundleDropOtaHTTP.swift",
+        "BundleDropOtaInstaller.swift",
+        "BundleDropOtaManifest.swift",
+        "BundleDropOtaScope.swift",
+        "BundleDropNativeOta.swift",
         "BundleDropLocator.h",
         "BundleDropLocator.m",
         "BundleDropLocator.swift",
@@ -61,6 +68,7 @@ let package = Package(
       name: "BundleDropIOSCore",
       dependencies: [
         "BundleDropXdeltaNative",
+        "BundleDropZipExtractorObjC",
       ],
       path: "ios",
       exclude: [
@@ -80,6 +88,13 @@ let package = Package(
         "BundleDropStartupRecovery.swift",
         "BundleDropStartupRecoveryAdapter.swift",
         "BundleDropRuntimeCrypto.swift",
+        "BundleDropOtaConfiguration.swift",
+        "BundleDropOtaDelivery.swift",
+        "BundleDropOtaHTTP.swift",
+        "BundleDropOtaInstaller.swift",
+        "BundleDropOtaManifest.swift",
+        "BundleDropOtaScope.swift",
+        "BundleDropNativeOta.swift",
       ]
     ),
     .testTarget(

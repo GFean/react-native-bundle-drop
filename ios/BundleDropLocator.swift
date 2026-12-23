@@ -22,6 +22,10 @@ import Foundation
     return userDefaults.bool(forKey: otaEnabledKey)
   }
 
+  static func setOtaEnabled(_ enabled: Bool, userDefaults: UserDefaults = .standard) {
+    userDefaults.set(enabled, forKey: otaEnabledKey)
+  }
+
   static func getBinaryVersionKey(bundle: Bundle = .main) -> String {
     let version = bundle.infoDictionary?["CFBundleShortVersionString"] as? String ?? "unknown"
     let build = bundle.infoDictionary?["CFBundleVersion"] as? String ?? "0"
@@ -80,6 +84,12 @@ import Foundation
       BundleDropStartupRecoveryAdapter.clearCapturedSelection()
       return nil
     }
+    if let prepared = BundleDropNativeOta.shared?.preparedStartupSelection(), prepared.finished {
+      return prepared.url
+    }
+    if let ordinary = BundleDropNativeOta.shared?.selectOrdinaryStartupIfNeeded(), ordinary.finished {
+      return ordinary.url
+    }
     let fm = FileManager.default
     guard let lib = fm.urls(for: .libraryDirectory, in: .userDomainMask).first else { return nil }
     guard let docs = fm.urls(for: .documentDirectory, in: .userDomainMask).first else { return nil }
@@ -94,6 +104,26 @@ import Foundation
         BundleDropStartupRecoveryAdapter.selectStartupBundle(bundleDropRoot: root)
       }
     )
+  }
+
+  @objc public static func prepareStartup(completion: @escaping () -> Void) {
+    guard hasRuntimeIdentityForOta(), isOtaEnabled(), let ota = BundleDropNativeOta.shared else {
+      if Thread.isMainThread { completion() }
+      else { DispatchQueue.main.async(execute: completion) }
+      return
+    }
+    ota.prepareStartup(completion: completion)
+  }
+
+  @discardableResult
+  static func prepareBinaryForOta(root: URL, documents: URL, userDefaults: UserDefaults = .standard) -> Bool {
+    let current = getBinaryVersionKey()
+    let result = BundleDropOtaResolver.resolve(
+      bundleDropRoot: root, documentsDirectory: documents, currentBinaryVersion: current,
+      storedBinaryVersion: userDefaults.string(forKey: binaryVersionKey), verifyCurrent: false
+    )
+    userDefaults.set(result.storedVersion, forKey: binaryVersionKey)
+    return result.storedVersion == current
   }
 
   static func bundleURL(
@@ -114,7 +144,8 @@ import Foundation
       documentsDirectory: documentsDirectory,
       currentBinaryVersion: currentBinaryVersion,
       storedBinaryVersion: lastVersion,
-      fileManager: fileManager
+      fileManager: fileManager,
+      verifyCurrent: startupSelection == nil
     )
 
     if shouldLogBinaryUpdate, result.clearedOta, let lastVersion = lastVersion {

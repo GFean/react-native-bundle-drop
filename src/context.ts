@@ -3,7 +3,8 @@ import RNFS from './native/fs';
 
 import { loadConfig } from './loadConfig';
 import { resolveExpoNativeRuntimeVersion } from './expo/nativeIdentity';
-import { getNativeRuntimeVersion, isBundleDropNativeAvailable } from './native/bundleDropNative';
+import { getNativeRuntimeVersion } from './native/bundleDropNative';
+import { resolveProjectChannel } from './projectStartupOptions';
 
 export const config = loadConfig();
 
@@ -16,32 +17,18 @@ const platformRuntimeVersion =
     ? configuredRuntimeVersion[platform]
     : undefined;
 
-const isExpoDevelopmentWithoutNativeAdapter =
-  config.projectType === 'expo' &&
-  typeof __DEV__ !== 'undefined' &&
-  __DEV__ &&
-  !isBundleDropNativeAvailable();
-
 const configuredRuntime =
   typeof platformRuntimeVersion === 'string'
     ? platformRuntimeVersion
     : platformRuntimeVersion?.source === 'appVersion' ||
         platformRuntimeVersion?.source === 'nativeVersion'
-      ? isExpoDevelopmentWithoutNativeAdapter
-        ? undefined
-        : resolveExpoNativeRuntimeVersion(platformRuntimeVersion.source)
+      ? resolveExpoNativeRuntimeVersion(platformRuntimeVersion.source)
       : undefined;
 
 const binaryRuntime = getNativeRuntimeVersion();
-const needsNativeRuntime = platformRuntimeVersion && typeof platformRuntimeVersion === 'object' &&
-  platformRuntimeVersion.source === 'native';
-if (needsNativeRuntime && binaryRuntime === undefined && !isExpoDevelopmentWithoutNativeAdapter &&
-    !(typeof __DEV__ !== 'undefined' && __DEV__)) {
-  throw new Error('[BundleDrop] Fingerprint runtime requires a new native binary with embedded identity.');
-}
 export const runtimeVersion = binaryRuntime !== undefined ? binaryRuntime ?? undefined : configuredRuntime;
 
-export const defaultChannel = config.defaultChannel || 'develop';
+export const defaultChannel = resolveProjectChannel(config);
 
 const configuredMaxCrashCount = config.rollback?.maxCrashCount ?? 3;
 if (

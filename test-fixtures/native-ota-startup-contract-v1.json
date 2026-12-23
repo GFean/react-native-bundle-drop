@@ -1,0 +1,34 @@
+{
+  "schemaVersion": 1,
+  "startupConfig": {
+    "schemaVersion": 1,
+    "channel": "develop",
+    "waitMs": 1500,
+    "options": {
+      "environment": "production",
+      "policy": "on-next-launch",
+      "enabled": true,
+      "checkOnly": false
+    },
+    "serverUrl": "https://api.example.test",
+    "project": { "slug": "playground" },
+    "rollback": {
+      "maxCrashCount": 3,
+      "healthCheckMode": "auto",
+      "healthyAfterSec": 0
+    }
+  },
+  "scenarios": [
+    { "name": "zero wait", "waitMs": 0, "nativeCheck": false },
+    { "name": "legacy channel only", "channel": null, "nativeCheck": false },
+    { "name": "suspended scope", "suspended": true, "nativeCheck": false },
+    { "name": "manual policy", "policy": "manual", "nativeCheck": false },
+    { "name": "disabled", "enabled": false, "nativeCheck": false },
+    { "name": "check only", "checkOnly": true, "nativeCheck": true, "stage": false },
+    { "name": "signed CDN NOOP", "decision": "NOOP", "originResolve": 0, "authorize": 0 },
+    { "name": "verified before deadline", "completedAtMs": 1499, "stage": true, "selectOnFirstRender": true, "attempts": 1 },
+    { "name": "verified at deadline", "completedAtMs": 1500, "stage": true, "selectOnFirstRender": false, "reloads": 0 },
+    { "name": "switch away and back during transfer", "changes": ["other", "develop"], "stage": false },
+    { "name": "switch away and back after staging", "changes": ["other", "develop"], "promoteOffline": false }
+  ]
+}

@@ -97,7 +97,8 @@ object BundleDropFileOps {
               fos.write(buf, 0, len)
             }
           }
-          if (java.nio.file.Files.isSymbolicLink(outFile.toPath())) {
+          // Compare with the canonical parent so the symlink check works on API 21–25 as well.
+          if (File(outFile.parentFile!!.canonicalFile, outFile.name).absolutePath != outFile.canonicalPath) {
             try { outFile.delete() } catch (_: Exception) {}
             throw SecurityException("Symlink ZIP entries are not allowed: $normalizedName")
           }

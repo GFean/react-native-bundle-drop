@@ -1,4 +1,5 @@
 import type { FingerprintOptions } from './fingerprint/types';
+import type { UpdatePolicy } from './types';
 
 /**
  * Shape of `bundle.drop.config.js` after it is loaded through Metro.
@@ -6,6 +7,9 @@ import type { FingerprintOptions } from './fingerprint/types';
 export type RuntimeDeliveryConfig = {
   manifestBaseUrl: string;
   manifestAccessId: string;
+  edgeAuthorizationChannel?: string;
+  edgeAuthorizationVersion?: 1;
+  directArtifactAuthorizationOrigin?: string;
   publicKeys: Record<string, {
     kty: 'EC';
     crv: 'P-256';
@@ -69,8 +73,19 @@ export type BundleDropProjectConfig = {
         /** Explicitly resolve concrete values from the evaluated Expo app config. */
         source: 'expo';
       };
-  /** Default OTA channel used before runtime code sets another channel. */
+  /** Default OTA channel for JS and native startup. */
+  channel?: string;
+  /** Legacy default for JS when channel is omitted. */
   defaultChannel?: string;
+  /** Options baked into the native binary for automatic startup updates. */
+  startup?: {
+    /** Maximum time startup waits for a verified update, in milliseconds. Defaults to zero. */
+    waitMs?: number;
+    environment?: string;
+    policy?: UpdatePolicy;
+    enabled?: boolean;
+    checkOnly?: boolean;
+  };
   /** Rollback/crash recovery tuning. */
   rollback?: {
     /** Crash count required before rollback. */

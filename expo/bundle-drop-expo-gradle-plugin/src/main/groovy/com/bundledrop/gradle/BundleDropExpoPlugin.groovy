@@ -14,6 +14,10 @@ class BundleDropExpoPlugin implements Plugin<Project> {
       packageRoot,
       'lib/CLI/scripts/expo/write-build-receipt.js'
     ).canonicalFile
+    def startupWriter = new File(
+      packageRoot,
+      'lib/CLI/scripts/native/write-startup-config.js'
+    ).canonicalFile
     if (!receiptWriter.isFile()) {
       throw new GradleException(
         "Bundle Drop receipt writer is missing from the installed package: ${receiptWriter}"
@@ -24,7 +28,7 @@ class BundleDropExpoPlugin implements Plugin<Project> {
     androidComponents.onVariants(
       androidComponents.selector().withBuildType('release')
     ) { variant ->
-      registerIdentityAsset(project, variant, receiptWriter)
+      registerIdentityAsset(project, variant, receiptWriter, startupWriter)
     }
   }
 
@@ -45,7 +49,12 @@ class BundleDropExpoPlugin implements Plugin<Project> {
     return packageRoot
   }
 
-  private static void registerIdentityAsset(Project project, variant, File receiptWriter) {
+  private static void registerIdentityAsset(
+    Project project,
+    variant,
+    File receiptWriter,
+    File startupWriter
+  ) {
     if (variant.outputs.size() != 1) {
       throw new GradleException(
         "Bundle Drop requires one exact Android output for ${variant.name}."
@@ -65,6 +74,7 @@ class BundleDropExpoPlugin implements Plugin<Project> {
       })
       task.nodeBinary.set(System.getenv('NODE_BINARY') ?: 'node')
       task.receiptWriter.set(receiptWriter)
+      task.startupWriter.set(startupWriter)
       task.expoProjectRoot.set(project.rootProject.projectDir.parentFile)
       task.outputDirectory.set(
         project.layout.buildDirectory.dir(

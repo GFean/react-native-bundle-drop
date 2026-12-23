@@ -1,0 +1,16 @@
+{
+  "cases": [
+    { "name": "signed-hit", "decision": "NO_PUBLISHED_BUNDLE", "manifest": 1, "lookup": 0, "origin": 0 },
+    { "name": "unpublished", "state": "unpublished", "decision": "NO_PUBLISHED_BUNDLE", "manifest": 1, "lookup": 1, "origin": 0 },
+    { "name": "invalid-channel", "state": "invalid_channel", "decision": "INVALID_CHANNEL", "manifest": 1, "lookup": 1, "origin": 0 },
+    { "name": "publishing", "state": "publishing", "decision": "EDGE_MANIFEST_UNAVAILABLE", "manifest": 1, "lookup": 1, "origin": 0 },
+    { "name": "scope-mismatch", "state": "published", "decision": "EDGE_MANIFEST_UNAVAILABLE", "manifest": 1, "lookup": 1, "origin": 0 },
+    { "name": "unknown", "state": "unknown", "decision": "EDGE_MANIFEST_UNAVAILABLE", "manifest": 1, "lookup": 1, "origin": 0 },
+    { "name": "invalid-lease", "decision": "EDGE_MANIFEST_UNAVAILABLE", "manifest": 1, "lookup": 0, "origin": 0 },
+    { "name": "published-available", "state": "published", "decision": "NO_PUBLISHED_BUNDLE", "manifest": 2, "lookup": 1, "origin": 0 },
+    { "name": "published-missing", "state": "published", "decision": "TARGETING_NOT_MATCHED", "manifest": 2, "lookup": 1, "origin": 1 },
+    { "name": "deadline", "state": "published", "decision": "EDGE_MANIFEST_UNAVAILABLE", "manifest": 2, "lookup": 1, "origin": 0 },
+    { "name": "non-404", "decision": "TARGETING_NOT_MATCHED", "manifest": 1, "lookup": 0, "origin": 1 },
+    { "name": "manual", "decision": "TARGETING_NOT_MATCHED", "manifest": 1, "lookup": 0, "origin": 1 }
+  ]
+}

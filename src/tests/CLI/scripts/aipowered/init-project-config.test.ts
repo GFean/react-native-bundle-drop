@@ -5,6 +5,12 @@ import type {
 } from '../../../../CLI/scripts/aipowered/types';
 import fs from 'fs-extra';
 import path from 'path';
+import {
+  RN71_JAVA_MAIN_APPLICATION,
+  RN71_OBJC_APP_DELEGATE,
+  RN85_ANDROID_NATIVE_PATHS_MAIN_APPLICATION,
+  RN85_SWIFT_APP_DELEGATE,
+} from '../../../fixtures/rn85SwiftAppDelegate';
 import { queuePromptResponse } from '../../../mocks/modules/prompts';
 import { createTempProjectDir, removeTempDir } from '../../../utils/tempDir';
 
@@ -65,7 +71,13 @@ jest.mock('../../../../CLI/scripts/aipowered/scanner', () => ({
     return {
       ...scan,
       snapshot: new Map(),
-      request: { ...scan.request, schemaVersion: 2, nativeEditPaths: [bareChange.file] },
+      request: {
+        ...scan.request,
+        schemaVersion: 2,
+        nativeEditPaths: scan.request.files
+          .filter((file: { kind: string }) => ['ios_entrypoint', 'android_entrypoint'].includes(file.kind))
+          .map((file: { path: string }) => file.path),
+      },
     };
   },
 }));
@@ -257,6 +269,45 @@ describe('initProjectConfigAi', () => {
     consoleLogSpy.mockRestore();
     for (const root of temporaryRoots.splice(0)) removeTempDir(root);
   });
+
+  const stockAndroidLauncher = (alreadyWired = false) => {
+    const root = createTempProjectDir();
+    temporaryRoots.push(root);
+    cwdSpy.mockReturnValue(root);
+    const manifestFile = 'android/app/src/main/AndroidManifest.xml';
+    const manifest = [
+      '<manifest xmlns:android="http://schemas.android.com/apk/res/android">',
+      '  <application android:name=".MainApplication">',
+      '    <activity android:name=".MainActivity" android:launchMode="singleTask" android:exported="true">',
+      '      <intent-filter>',
+      '        <action android:name="android.intent.action.MAIN" />',
+      '        <category android:name="android.intent.category.LAUNCHER" />',
+      '      </intent-filter>',
+      '    </activity>',
+      '  </application>',
+      '</manifest>',
+    ].join('\n');
+    fs.outputFileSync(path.join(root, manifestFile), manifest);
+    const context = scanner('bare');
+    context.projectRoot = root;
+    context.request.files[0].content = RN85_ANDROID_NATIVE_PATHS_MAIN_APPLICATION
+      .replace('app.bundledrop.harness.rn85', 'com.demo');
+    const mainActivity = bareChange.file.replace('MainApplication.kt', 'MainActivity.kt');
+    const fallback = alreadyWired ? [
+      '  override fun onCreate(savedInstanceState: android.os.Bundle?) {',
+      '    com.bundledrop.BundleDropNativePaths.startStartupPreflight(this)',
+      '    super.onCreate(savedInstanceState)',
+      '  }',
+    ] : [];
+    context.request.files.push({
+      path: mainActivity,
+      kind: 'android_entrypoint',
+      content: ['package com.demo', 'class MainActivity : ReactActivity() {', ...fallback, '}'].join('\n'),
+      sha256: 'activity-source',
+    });
+    mockScanProjectForAiSetup.mockReturnValue(context);
+    return { root, mainActivity, manifestFile, manifest };
+  };
 
   const createCommittedNativeProject = () => {
     const root = createTempProjectDir();
@@ -970,6 +1021,136 @@ describe('initProjectConfigAi', () => {
     );
   });
 
+  it('adds local startup wiring to provider edits and an already-configured iOS host', async () => {
+    const context = scanner('bare');
+    const appDelegate = 'ios/Example/AppDelegate.swift';
+    const mainActivity = bareChange.file.replace('MainApplication.kt', 'MainActivity.kt');
+    const inlineHost = RN85_ANDROID_NATIVE_PATHS_MAIN_APPLICATION
+      .replace('import com.bundledrop.BundleDropNativePaths', 'import com.bundledrop.BundleDropModule')
+      .replace('BundleDropNativePaths.getDownloadedBundlePath(applicationContext)',
+        'if (BuildConfig.DEBUG) { null } else { BundleDropModule.resolveJSBundleFile(applicationContext, null) }');
+    context.request.files.push(
+      { path: appDelegate, kind: 'ios_entrypoint', content: RN85_SWIFT_APP_DELEGATE, sha256: 'swift' },
+      { path: 'ios/Example/Other.swift', kind: 'ios_entrypoint', content: '', sha256: 'empty' },
+      { path: mainActivity, kind: 'android_entrypoint', content: 'class MainActivity : ReactActivity() {}', sha256: 'activity' },
+    );
+    mockScanProjectForAiSetup.mockReturnValue(context);
+    const plannedActivity = {
+      ...bareChange,
+      file: mainActivity,
+      originalSha256: 'activity',
+      updated: 'class MainActivity : ReactActivity() {\n  override fun getMainComponentName() = "fixture"\n}',
+    };
+    mockRequestAiSetupPlan.mockResolvedValue(plan({
+      changes: [{ ...bareChange, updated: inlineHost }, plannedActivity],
+    }));
+
+    await initProjectConfigAi({ yes: true });
+
+    expect(mockApplySetupPatchPlans).toHaveBeenCalledWith(expect.objectContaining({
+      changes: expect.arrayContaining([
+        expect.objectContaining({
+          file: bareChange.file,
+          updated: inlineHost,
+        }),
+        expect.objectContaining({
+          file: mainActivity,
+          updated: expect.stringContaining('BundleDropNativePaths.startStartupPreflight(this)'),
+        }),
+        expect.objectContaining({
+          file: appDelegate,
+          updated: expect.stringContaining('BundleDropLocator.prepareStartup'),
+        }),
+      ]),
+      verifiedNativePaths: new Set([bareChange.file, appDelegate, mainActivity]),
+    }));
+  });
+
+  it('wires the existing legacy Java and Objective-C bundle owners', async () => {
+    const context = scanner('bare');
+    const java = bareChange.file.replace(/\.kt$/, '.java');
+    const mainActivity = java.replace('MainApplication.java', 'MainActivity.java');
+    const objc = 'ios/Example/AppDelegate.mm';
+    const androidSource = RN71_JAVA_MAIN_APPLICATION.replace(
+      'class MainApplication {',
+      'class MainApplication extends Application implements ReactApplication {\n' +
+        '  public void onCreate() {\n    super.onCreate();\n    loadReactNative();\n  }\n',
+    );
+    const iosSource = RN71_OBJC_APP_DELEGATE.replace(
+      '@implementation AppDelegate\n',
+      '@implementation AppDelegate\n' +
+        '- (BOOL)application:(UIApplication *)application didFinishLaunchingWithOptions:(NSDictionary *)launchOptions\n' +
+        '{\n  return [super application:application didFinishLaunchingWithOptions:launchOptions];\n}\n',
+    );
+    context.request.files.push(
+      { path: java, kind: 'android_entrypoint', content: androidSource, sha256: 'java' },
+      { path: mainActivity, kind: 'android_entrypoint', content: 'class MainActivity extends ReactActivity {}', sha256: 'activity' },
+      { path: objc, kind: 'ios_entrypoint', content: iosSource, sha256: 'objc' },
+    );
+    mockScanProjectForAiSetup.mockReturnValue(context);
+
+    await initProjectConfigAi({ yes: true });
+
+    expect(mockApplySetupPatchPlans).toHaveBeenCalledWith(expect.objectContaining({
+      changes: [
+        expect.objectContaining({
+          file: mainActivity,
+          updated: expect.stringContaining('BundleDropNativePaths.startStartupPreflight(this);'),
+        }),
+        expect.objectContaining({
+          file: objc,
+          updated: expect.stringContaining('[BundleDropLocator prepareStartupWithCompletion:^{'),
+        }),
+      ],
+    }));
+  });
+
+  it('applies stock launcher files as one local transaction alongside the direct fallback', async () => {
+    const { root, mainActivity, manifestFile, manifest } = stockAndroidLauncher();
+
+    await initProjectConfigAi({ yes: true });
+
+    expect(mockApplySetupPatchPlans).toHaveBeenCalledWith(expect.objectContaining({
+      changes: [expect.objectContaining({
+        file: mainActivity,
+        updated: expect.stringContaining('BundleDropNativePaths.startStartupPreflight(this)'),
+      })],
+    }));
+    expect(mockApplyExpoConfigurationChanges).toHaveBeenCalledWith({
+      projectRoot: root,
+      allowBareAndroidLauncher: true,
+      changes: [
+        expect.objectContaining({
+          file: 'android/app/src/main/java/com/demo/BundleDropStartupActivity.java',
+          original: null,
+          updated: expect.stringContaining('BundleDropNativePaths.prepareStartup('),
+        }),
+        expect.objectContaining({
+          file: manifestFile,
+          original: manifest,
+          updated: expect.stringContaining('android:name=".BundleDropStartupActivity"'),
+        }),
+      ],
+    });
+  });
+
+  it('restores native setup if an already-wired app gains a custom launcher route during review', async () => {
+    const { root } = stockAndroidLauncher(true);
+    const backup = { projectRoot: root, backupDir: path.join(root, 'native-backup'), changedFiles: [] };
+    mockApplySetupPatchPlans.mockImplementationOnce(() => {
+      fs.outputFileSync(
+        path.join(root, 'android/app/src/release/AndroidManifest.xml'),
+        '<manifest><application><activity android:name=".CustomLauncher" /></application></manifest>',
+      );
+      return backup;
+    });
+
+    await expect(initProjectConfigAi({ yes: true })).rejects.toThrow('Android launcher routing changed during review');
+
+    expect(mockApplyExpoConfigurationChanges).not.toHaveBeenCalled();
+    expect(mockRestoreSetupBackups).toHaveBeenCalledWith(backup);
+  });
+
   it('persists the bare discriminator through the transactional setup path', async () => {
     const root = createTempProjectDir();
     temporaryRoots.push(root);
@@ -1020,6 +1201,26 @@ describe('initProjectConfigAi', () => {
           updated: expect.stringContaining('!.bundle-drop/runtime-delivery.lock.json'),
         }),
       ]),
+    });
+  });
+
+  it('pins runtime delivery trust when applying an Expo setup plan', async () => {
+    const root = createTempProjectDir();
+    temporaryRoots.push(root);
+    cwdSpy.mockReturnValue(root);
+    mockDetectProjectType.mockReturnValue('expo');
+    mockScanProjectForAiSetup.mockReturnValue(scanner('expo'));
+    const content = '{"schemaVersion":1}\n';
+
+    await initProjectConfigAi({ yes: true, runtimeDeliveryBootstrap: { content } });
+
+    expect(mockApplyExpoConfigurationChanges).toHaveBeenCalledWith({
+      projectRoot: root,
+      changes: [expect.objectContaining({
+        file: '.bundle-drop/runtime-delivery.lock.json',
+        original: null,
+        updated: content,
+      })],
     });
   });
 

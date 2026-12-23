@@ -3,14 +3,29 @@ import React
 import UIKit
 
 @objc(BundleDropModule)
-final class BundleDropModule: NSObject {
+final class BundleDropModule: RCTEventEmitter {
 
   private var startupContentObserver: NSObjectProtocol?
-
-  @objc weak var bridge: RCTBridge?
+  private var otaProgressObserver: NSObjectProtocol?
 
   deinit {
     if let startupContentObserver { NotificationCenter.default.removeObserver(startupContentObserver) }
+    if let otaProgressObserver { NotificationCenter.default.removeObserver(otaProgressObserver) }
+  }
+
+  override func supportedEvents() -> [String] { ["BundleDropOtaProgress"] }
+
+  override func startObserving() {
+    otaProgressObserver = NotificationCenter.default.addObserver(
+      forName: BundleDropNativeOta.progressNotification, object: nil, queue: .main
+    ) { [weak self] event in
+      self?.sendEvent(withName: "BundleDropOtaProgress", body: event.userInfo)
+    }
+  }
+
+  override func stopObserving() {
+    if let otaProgressObserver { NotificationCenter.default.removeObserver(otaProgressObserver) }
+    otaProgressObserver = nil
   }
 
   private func observeStartupContentIfNeeded() {
@@ -50,6 +65,80 @@ final class BundleDropModule: NSObject {
     }
   }
 
+  private func runOtaOperation(
+    errorCode: String,
+    resolve: @escaping RCTPromiseResolveBlock,
+    reject: @escaping RCTPromiseRejectBlock,
+    operation: @escaping (BundleDropNativeOta) async throws -> Any?
+  ) {
+    Task.detached(priority: .userInitiated) {
+      do {
+        guard let ota = BundleDropNativeOta.shared else { throw BundleDropOtaError.unavailable }
+        resolve(try await operation(ota))
+      } catch is BundleDropOtaInstaller.TransportError {
+        reject("DOWNLOAD_FAILED", "Bundle Drop could not download the OTA artifact.", nil)
+      } catch BundleDropOtaError.resolveFailed {
+        reject("RESOLVE_FAILED", "Bundle Drop could not resolve an OTA update.", nil)
+      } catch {
+        let message = (error as? BundleDropOtaError)?.localizedDescription ?? "Bundle Drop native OTA operation failed."
+        reject(errorCode, message, nil)
+      }
+    }
+  }
+
+  @objc func configureOtaSession(
+    _ json: String, resolve: @escaping RCTPromiseResolveBlock, reject: @escaping RCTPromiseRejectBlock
+  ) {
+    runOtaOperation(errorCode: "ERR_OTA_SESSION", resolve: resolve, reject: reject) { try $0.configureSession(json) }
+  }
+
+  @objc func setStartupChannelOverride(
+    _ channel: String?, resolve: @escaping RCTPromiseResolveBlock, reject: @escaping RCTPromiseRejectBlock
+  ) {
+    runOtaOperation(errorCode: "ERR_OTA_CHANNEL", resolve: resolve, reject: reject) {
+      try $0.setOverride(channel)
+    }
+  }
+
+  @objc func setOtaSessionChannel(
+    _ channel: String, resolve: @escaping RCTPromiseResolveBlock, reject: @escaping RCTPromiseRejectBlock
+  ) {
+    runOtaOperation(errorCode: "ERR_OTA_CHANNEL", resolve: resolve, reject: reject) {
+      try $0.setSessionChannel(channel)
+      return nil
+    }
+  }
+
+  @objc func resolveOtaUpdate(
+    _ json: String, resolve: @escaping RCTPromiseResolveBlock, reject: @escaping RCTPromiseRejectBlock
+  ) {
+    runOtaOperation(errorCode: "RESOLVE_FAILED", resolve: resolve, reject: reject) { try await $0.resolve(json) }
+  }
+
+  @objc func stageOtaUpdate(
+    _ json: String, resolve: @escaping RCTPromiseResolveBlock, reject: @escaping RCTPromiseRejectBlock
+  ) {
+    runOtaOperation(errorCode: "INSTALL_FAILED", resolve: resolve, reject: reject) { try await $0.stage(json) }
+  }
+
+  @objc func getStagedOtaUpdate(
+    _ resolve: @escaping RCTPromiseResolveBlock, reject: @escaping RCTPromiseRejectBlock
+  ) {
+    runOtaOperation(errorCode: "ERR_OTA_STAGE_STATE", resolve: resolve, reject: reject) { try $0.staged() }
+  }
+
+  @objc func getOtaInstallId(
+    _ resolve: @escaping RCTPromiseResolveBlock, reject: @escaping RCTPromiseRejectBlock
+  ) {
+    runOtaOperation(errorCode: "ERR_OTA_INSTALL_ID", resolve: resolve, reject: reject) { try $0.installId() }
+  }
+
+  @objc func activateStagedOtaUpdate(
+    _ hash: String, resolve: @escaping RCTPromiseResolveBlock, reject: @escaping RCTPromiseRejectBlock
+  ) {
+    runOtaOperation(errorCode: "APPLY_FAILED", resolve: resolve, reject: reject) { try $0.activateStaged(hash) }
+  }
+
   // MARK: - OTA bundle path
 
   @objc
@@ -57,6 +146,10 @@ final class BundleDropModule: NSObject {
     _ resolve: @escaping RCTPromiseResolveBlock,
     rejecter reject: @escaping RCTPromiseRejectBlock
   ) {
+    if BundleDropNativeOta.shared?.launchedEmbeddedWhileVerifyingLocalBundle() == true {
+      resolve(nil)
+      return
+    }
     if let url = BundleDropStartupRecoveryAdapter.downloadedBundleURL() {
       print("📦 Found downloaded bundle at: \(url.path)")
       resolve(url.path)
@@ -165,8 +258,11 @@ final class BundleDropModule: NSObject {
     resolve: @escaping RCTPromiseResolveBlock,
     reject: @escaping RCTPromiseRejectBlock
   ) {
-    UserDefaults.standard.set(enabled, forKey: BundleDropLocatorCore.otaEnabledKey)
-    resolve(nil)
+    BundleDropLocatorCore.setOtaEnabled(enabled)
+    runFileOperation(errorCode: "ERR_OTA_ENABLED", resolve: resolve, reject: reject) {
+      try BundleDropNativeOta.shared?.setEnabled(enabled)
+      return nil
+    }
   }
 
   @objc
@@ -177,19 +273,25 @@ final class BundleDropModule: NSObject {
         return
       }
 
-      guard let url = BundleDropStartupRecoveryAdapter.beginReload() else {
-        print("⚠️ No validated reload target; skipping restart.")
-        return
-      }
-
       Self.isReloading = true
-      print("🔄 Restarting RN from \(url.path)")
+      Self.fileOpsQueue.async {
+        let proof = try? BundleDropStartupRecoveryAdapter.prepareStartupVerification()
+        let url = BundleDropStartupRecoveryAdapter.beginReload(verification: proof)
+        DispatchQueue.main.async {
+          guard let url else {
+            Self.isReloading = false
+            print("⚠️ No validated reload target; skipping restart.")
+            return
+          }
+          BundleDropNativeOta.shared?.replacePreparedStartupSelectionForReload(url)
+          print("🔄 Restarting RN from \(url.path)")
+          RCTReloadCommandSetBundleURL(url)
+          RCTTriggerReloadCommandListeners("bundle-drop-restart")
 
-      RCTReloadCommandSetBundleURL(url)
-      RCTTriggerReloadCommandListeners("bundle-drop-restart")
-
-      DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
-        Self.isReloading = false
+          DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
+            Self.isReloading = false
+          }
+        }
       }
     }
   }
@@ -207,6 +309,7 @@ final class BundleDropModule: NSObject {
       "DocumentDirectoryPath": docs,
       "LibraryDirectoryPath": lib,
       "startupRecoveryProtocolVersion": BundleDropStartupRecoveryAdapter.protocolVersion,
+      "nativeOtaProtocolVersion": BundleDropNativeOta.protocolVersion,
       "nativeRuntimeVersion": BundleDropLocatorCore.getRuntimeVersion() ?? NSNull(),
       "startupRecoverySelectedHash": BundleDropStartupRecoveryAdapter.capturedSelectedHash() ?? NSNull(),
       "startupRecoveryAttemptHash": attempt.hash ?? NSNull(),

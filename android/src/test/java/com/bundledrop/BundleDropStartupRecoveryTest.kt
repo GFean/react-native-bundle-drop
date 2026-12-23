@@ -10,6 +10,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
@@ -919,14 +920,120 @@ class BundleDropStartupRecoveryTest {
     }
     assertEquals(bundlePath, selected.bundlePath)
     assertEquals(hash, BundleDropStartupRecovery.startupSelectedHash())
+    assertEquals(bundlePath, BundleDropStartupRecovery.capturedBundle()?.path)
     assertNull(BundleDropStartupRecovery.startupAttempt())
 
     val failedClosed = BundleDropStartupRecovery.selectForStartup(context) {
       throw IllegalStateException("storage unavailable")
     }
     assertNull(failedClosed.bundlePath)
+    assertNotNull(BundleDropStartupRecovery.capturedBundle())
+    assertNull(BundleDropStartupRecovery.capturedBundle()?.path)
     assertNull(BundleDropStartupRecovery.startupSelectedHash())
     assertNull(BundleDropStartupRecovery.startupAttempt())
+  }
+
+  @Test
+  fun `preflight previews local recovery and the final selector creates the only attempt`() {
+    val root = tempFolder.newFolder("preflight-preview")
+    val filesDir = root.parentFile!!
+    val hash = writeBundle(root, "candidate")
+    val firstLaunch = controller(root, filesDir, "first-launch")
+    firstLaunch.activateCandidate(hash, 1, "manual", 0.0)
+    val initialLedger = File(root, BundleDropStartupRecoveryController.RECOVERY_LEDGER).readText()
+    val preview = firstLaunch.verifyStartupBundles()
+    assertEquals(hash, preview.active?.hash)
+    assertEquals(initialLedger, File(root, BundleDropStartupRecoveryController.RECOVERY_LEDGER).readText())
+    assertEquals("armed", firstLaunch.snapshot().getString("phase"))
+
+    assertNull(firstLaunch.selectForStartup(verifiedBundles = emptyMap()).bundlePath)
+    assertEquals(hash, pointerHash(root, "current.json"))
+    val verified = preview.bundles
+    val attempt = firstLaunch.selectForStartup(verifiedBundles = verified)
+    assertNotNull(attempt.attemptId)
+    assertEquals(attempt.attemptId, firstLaunch.selectForStartup(verifiedBundles = verified).attemptId)
+
+    val secondLaunch = controller(root, filesDir, "second-launch")
+    val attemptLedger = File(root, BundleDropStartupRecoveryController.RECOVERY_LEDGER).readText()
+    val failedPreview = secondLaunch.verifyStartupBundles()
+    assertNull(failedPreview.active)
+    assertEquals(hash, failedPreview.pointerHash)
+    assertEquals(attemptLedger, File(root, BundleDropStartupRecoveryController.RECOVERY_LEDGER).readText())
+    assertEquals(hash, pointerHash(root, "current.json"))
+
+    assertNull(secondLaunch.selectForStartup(verifiedBundles = failedPreview.bundles).bundlePath)
+    val snapshot = secondLaunch.snapshot()
+    assertEquals(listOf(hash), jsonStrings(snapshot, "quarantinedHashes"))
+    assertEquals(1, snapshot.getJSONArray("pendingRecoveryEvents").length())
+  }
+
+  @Test
+  fun `read-only proof of a healthy OTA does not repair or replace the recovery journal`() {
+    val root = tempFolder.newFolder("stable-read-only-proof")
+    val filesDir = root.parentFile!!
+    val hash = writeBundle(root, "healthy")
+    val owner = controller(root, filesDir, "owner")
+    assertNull(owner.verifyStartupBundles().active)
+    owner.activateCandidate(hash, 2, "manual", 0.0)
+    val attempt = owner.selectForStartup()
+    assertTrue(owner.markHealthy(hash, attempt.attemptId!!))
+
+    val stored = File(root, BundleDropStartupRecoveryController.RECOVERY_LEDGER)
+    val original = stored.readText()
+    val verifyingProcess = controller(root, filesDir, "next")
+    val proof = verifyingProcess.verifyStartupBundles()
+    assertEquals(hash, proof.active?.hash)
+    assertEquals(hash, verifyingProcess.verifyKnownGoodBundles(proof.active).getValue(hash).hash)
+    assertNull(controller(root, filesDir, "different-runtime", expectedRuntime = "runtime-2").verifyStartupBundles().active)
+    assertNull(controller(root, filesDir, "different-binary", identity = "binary-2").verifyStartupBundles().active)
+
+    val backup = File(stored.path + ".bak")
+    assertTrue(stored.renameTo(backup))
+    assertEquals(hash, verifyingProcess.verifyStartupBundles().active?.hash)
+    assertFalse(stored.exists())
+    assertEquals(original, backup.readText())
+  }
+
+  @Test
+  fun `read-only proof excludes a revoked selected candidate without committing recovery`() {
+    val root = tempFolder.newFolder("revoked-read-only-proof")
+    val filesDir = root.parentFile!!
+    val hash = writeBundle(root, "candidate")
+    val owner = controller(root, filesDir, "owner")
+    owner.activateCandidate(hash, 0, "manual", 0.0)
+    assertEquals(hash, owner.verifyStartupBundles().active?.hash)
+    owner.setRevokedHashes(setOf(hash))
+    val stored = File(root, BundleDropStartupRecoveryController.RECOVERY_LEDGER)
+    val original = stored.readText()
+
+    val proof = owner.verifyStartupBundles()
+    assertNull(proof.active)
+    assertEquals(hash, proof.bundles.getValue(hash).hash)
+    assertEquals(original, stored.readText())
+    assertEquals(hash, pointerHash(root, "current.json"))
+  }
+
+  @Test
+  fun `proof predicts the same known good delivery base as recovery without changing the current pointer`() {
+    val root = tempFolder.newFolder("recoverable-read-only-proof")
+    val filesDir = root.parentFile!!
+    val stable = writeBundle(root, "stable")
+    val expired = writeBundle(root, "failed probation")
+    val first = controller(root, filesDir, "first")
+    first.activateCandidate(stable, 1, "manual", 0.0)
+    assertTrue(first.markHealthy(stable, first.selectForStartup().attemptId!!))
+    first.activateCandidate(expired, 1, "manual", 0.0)
+    first.selectForStartup()
+    val stored = File(root, BundleDropStartupRecoveryController.RECOVERY_LEDGER)
+    val previous = stored.readText()
+
+    val next = controller(root, filesDir, "next")
+    val proof = next.verifyStartupBundles()
+    assertEquals(stable, proof.active?.hash)
+    assertEquals(expired, pointerHash(root, "current.json"))
+    assertEquals(previous, stored.readText())
+    assertEquals(bundlePath(root, stable), next.selectForStartup(verifiedBundles = proof.bundles).bundlePath)
+    assertEquals(stable, pointerHash(root, "current.json"))
   }
 
   @Test
@@ -1018,6 +1125,51 @@ class BundleDropStartupRecoveryTest {
     assertFalse(alreadyEmbedded.rolledBack)
     assertTrue(alreadyEmbedded.toEmbedded)
     assertNull(alreadyEmbedded.hash)
+  }
+
+  @Test
+  fun `the loader selects only its verified recovery proof when the current bundle is newly revoked`() {
+    val root = tempFolder.newFolder("loader-revocation")
+    val filesDir = root.parentFile!!
+    val healthyHash = writeBundle(root, "healthy")
+    val candidateHash = writeBundle(root, "candidate")
+    val startup = controller(root, filesDir, "process")
+    startup.activateCandidate(healthyHash, 2, "manual", 0.0)
+    val first = startup.selectForStartup()
+    assertTrue(startup.markHealthy(healthyHash, first.attemptId!!))
+    startup.activateCandidate(candidateHash, 2, "manual", 0.0)
+    val candidate = requireNotNull(BundleDropOtaResolver.readCurrentVerified(root))
+    val workerProof = startup.verifyKnownGoodBundles() + (candidateHash to candidate)
+
+    startup.setRevokedHashes(setOf(candidateHash))
+    val selected = startup.selectForStartup(verifiedBundles = workerProof)
+    assertEquals(bundlePath(root, healthyHash), selected.bundlePath)
+    assertNull(selected.attemptId)
+    assertEquals(healthyHash, pointerHash(root, "current.json"))
+    assertEquals(0, startup.snapshot().getJSONArray("pendingRecoveryEvents").length())
+  }
+
+  @Test
+  fun `startup rollback uses off-thread proof and still rechecks the latest native revocations`() {
+    for (revokeFallback in listOf(false, true)) {
+      val root = tempFolder.newFolder("preverified-rollback-$revokeFallback")
+      val filesDir = root.parentFile!!
+      val stableHash = writeBundle(root, "known-good")
+      val candidateHash = writeBundle(root, "candidate")
+      val startup = controller(root, filesDir, "process")
+      startup.activateCandidate(stableHash, 2, "manual", 0.0)
+      val first = startup.selectForStartup()
+      assertTrue(startup.markHealthy(stableHash, first.attemptId!!))
+      startup.activateCandidate(candidateHash, 2, "manual", 0.0)
+      val proof = startup.verifyKnownGoodBundles()
+      assertEquals(setOf(stableHash), proof.keys)
+      if (revokeFallback) startup.setRevokedHashes(setOf(stableHash))
+
+      val result = startup.rollbackStartupBundle(forceEmbedded = false, verifiedFallbacks = proof)
+      assertTrue(result.rolledBack)
+      assertEquals(revokeFallback, result.toEmbedded)
+      assertEquals(stableHash.takeUnless { revokeFallback }, result.hash)
+    }
   }
 
   @Test

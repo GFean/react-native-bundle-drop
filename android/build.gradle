@@ -41,10 +41,6 @@ if (project.extensions.findByName('kotlin') == null) {
     apply plugin: "kotlin-android"
 }
 
-if (project.hasProperty("standalone")) {
-  apply plugin: "jacoco"
-}
-
 def getExtOrIntegerDefault(name) {
   return rootProject.ext.has(name) ? rootProject.ext.get(name) : (project.properties["BundleDrop_" + name]).toInteger()
 }
@@ -74,7 +70,6 @@ android {
   defaultConfig {
     minSdkVersion getExtOrIntegerDefault("minSdkVersion")
     targetSdkVersion getExtOrIntegerDefault("targetSdkVersion")
-    testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
 
     externalNativeBuild {
       cmake {
@@ -106,12 +101,15 @@ android {
   }
 }
 
-if (!project.hasProperty("standalone") && rootProject.findProject(":bundledrop-expo") == null) {
+if (project != rootProject && rootProject.findProject(":bundledrop-expo") == null) {
   def bundleDropProjectRoot = rootProject.projectDir.parentFile.canonicalFile
   def bundleDropConfigFile = new File(bundleDropProjectRoot, "bundle.drop.config.js")
   if (bundleDropConfigFile.isFile()) {
     def bundleDropIdentityWriter = file(
       "../lib/CLI/scripts/native/write-runtime-identity.js"
+    ).canonicalFile
+    def bundleDropStartupWriter = file(
+      "../lib/CLI/scripts/native/write-startup-config.js"
     ).canonicalFile
     if (!bundleDropIdentityWriter.isFile()) {
       throw new GradleException(
@@ -123,6 +121,10 @@ if (!project.hasProperty("standalone") && rootProject.findProject(":bundledrop-e
       bundleDropGeneratedAssets,
       "bundle-drop/build-identity.json"
     )
+    def bundleDropStartupOutput = new File(
+      bundleDropGeneratedAssets,
+      "bundle-drop/startup-config.json"
+    )
     android.sourceSets.main.assets.srcDir(bundleDropGeneratedAssets)
     def bundleDropCommandExecutor = objects.newInstance(
       BundleDropNativeIdentityCommandExecutor
@@ -132,7 +134,8 @@ if (!project.hasProperty("standalone") && rootProject.findProject(":bundledrop-e
     ) { task ->
       task.inputs.file(bundleDropConfigFile)
       task.inputs.file(bundleDropIdentityWriter)
-      task.outputs.file(bundleDropIdentityOutput)
+      task.inputs.file(bundleDropStartupWriter)
+      task.outputs.files(bundleDropIdentityOutput, bundleDropStartupOutput)
       // Fingerprint inputs extend beyond the config and writer. Recollect on
       // every build; the writer preserves the output mtime when bytes match.
       task.outputs.upToDateWhen { false }
@@ -144,6 +147,11 @@ if (!project.hasProperty("standalone") && rootProject.findProject(":bundledrop-e
           "--project-root", bundleDropProjectRoot.path,
           "--platform", "android",
           "--output", bundleDropIdentityOutput.path
+        ])
+        bundleDropCommandExecutor.execute(bundleDropProjectRoot, nodeBinary, [
+          bundleDropStartupWriter.path,
+          "--project-root", bundleDropProjectRoot.path,
+          "--output", bundleDropStartupOutput.path
         ])
       }
     }
@@ -167,116 +175,11 @@ repositories {
   google()
 }
 
-if (project.hasProperty("standalone")) {
-  // The standalone unit-test build resolves "react-android:+" to exercise the module
-  // against the newest React Native. Gradle's "+" also matches pre-releases, and a
-  // pre-release react-android (e.g. 0.87.0-rc.1) can ship newer Kotlin metadata than
-  // the standalone Kotlin compiler (BundleDrop_kotlinVersion) can read, which breaks
-  // compileDebugKotlin. Reject pre-release candidates so "+" keeps meaning "latest
-  // stable" without pinning a specific version.
-  configurations.all {
-    resolutionStrategy.componentSelection.all { selection ->
-      if (selection.candidate.group == "com.facebook.react"
-          && selection.candidate.module == "react-android"
-          && selection.candidate.version ==~ /(?i).*[-.](rc|alpha|beta|snapshot|dev|preview|m)\d*.*/) {
-        selection.reject("pre-release React Native is unsupported by the pinned standalone Kotlin toolchain")
-      }
-    }
-  }
-}
-
 def kotlin_version = getExtOrDefault("kotlinVersion")
 
 dependencies {
-  if (project.hasProperty("standalone")) {
-    compileOnly "com.facebook.react:react-android:+"
-  } else {
+  if (project != rootProject) {
     implementation "com.facebook.react:react-android"
   }
   implementation "org.jetbrains.kotlin:kotlin-stdlib:$kotlin_version"
-
-  if (project.hasProperty("standalone")) {
-    testImplementation "junit:junit:4.13.2"
-    testImplementation "com.squareup.okhttp3:okhttp:4.12.0"
-    testImplementation "org.json:json:20231013"
-    testImplementation "androidx.test:core:1.6.1"
-    testImplementation "org.robolectric:robolectric:4.14.1"
-    androidTestImplementation "junit:junit:4.13.2"
-    androidTestImplementation "androidx.test:core:1.6.1"
-    androidTestImplementation "androidx.test:runner:1.6.2"
-    androidTestImplementation "androidx.test.ext:junit:1.2.1"
-  }
-}
-
-// ---------------------------------------------------------------------------
-// JaCoCo coverage for host-side unit tests (standalone only)
-// ---------------------------------------------------------------------------
-
-if (project.hasProperty("standalone")) {
-  android.testOptions.unitTests.all {
-    jacoco {
-      includeNoLocationClasses = true
-      excludes = ["jdk.internal.*"]
-    }
-  }
-
-  def excludedFromCoverage = ["**/BundleDropModule*", "**/BundleDropPackage*"]
-
-  tasks.register("jacocoTestReport", JacocoReport) {
-    dependsOn "testDebugUnitTest"
-    group = "verification"
-    description = "Generate JaCoCo coverage report for debug unit tests"
-
-    def mainSrc = "${project.projectDir}/src/main/java"
-    def debugTree = fileTree(
-      dir: "${buildDir}/tmp/kotlin-classes/debug",
-      excludes: excludedFromCoverage
-    )
-    def execData = file("${buildDir}/jacoco/testDebugUnitTest.exec")
-
-    sourceDirectories.setFrom(files(mainSrc))
-    classDirectories.setFrom(debugTree)
-    executionData.setFrom(files(execData))
-
-    reports {
-      html.required = true
-      xml.required = true
-    }
-  }
-
-  tasks.register("jacocoCoverageGate", JacocoCoverageVerification) {
-    dependsOn "jacocoTestReport"
-    group = "verification"
-    description = "Enforce coverage thresholds on testable native classes"
-
-    def debugTree = fileTree(
-      dir: "${buildDir}/tmp/kotlin-classes/debug",
-      excludes: excludedFromCoverage
-    )
-    def execData = file("${buildDir}/jacoco/testDebugUnitTest.exec")
-
-    classDirectories.setFrom(debugTree)
-    executionData.setFrom(files(execData))
-
-    violationRules {
-      rule {
-        element = "CLASS"
-        includes = ["com.bundledrop.BundleDropOtaResolver"]
-        limit { counter = "LINE";   minimum = 0.90 }
-        limit { counter = "BRANCH"; minimum = 0.85 }
-      }
-      rule {
-        element = "CLASS"
-        includes = ["com.bundledrop.BundleDropStartupRecoveryController"]
-        limit { counter = "LINE";   minimum = 0.90 }
-        limit { counter = "BRANCH"; minimum = 0.70 }
-      }
-      rule {
-        element = "CLASS"
-        includes = ["com.bundledrop.BundleDropFileOps"]
-        limit { counter = "LINE";   minimum = 0.55 }
-        limit { counter = "BRANCH"; minimum = 0.55 }
-      }
-    }
-  }
 }

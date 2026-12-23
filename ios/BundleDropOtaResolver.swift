@@ -33,6 +33,18 @@ enum BundleDropOtaResolver {
     expectedRuntimeVersion: String? = nil,
     fileManager: FileManager = .default
   ) -> BundleDropOtaPointer? {
+    guard let hash = readPointerHash(named: filename, bundleDropRoot: bundleDropRoot, fileManager: fileManager) else {
+      return nil
+    }
+    return verifiedBundle(
+      hash: hash, bundleDropRoot: bundleDropRoot,
+      expectedRuntimeVersion: expectedRuntimeVersion, fileManager: fileManager
+    )
+  }
+
+  static func readPointerHash(
+    named filename: String, bundleDropRoot: URL, fileManager: FileManager = .default
+  ) -> String? {
     let pointerURL = bundleDropRoot.appendingPathComponent(filename)
     guard fileManager.fileExists(atPath: pointerURL.path) else { return nil }
 
@@ -43,12 +55,7 @@ enum BundleDropOtaResolver {
             hash.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil else {
         return nil
       }
-      return verifiedBundle(
-        hash: hash,
-        bundleDropRoot: bundleDropRoot,
-        expectedRuntimeVersion: expectedRuntimeVersion,
-        fileManager: fileManager
-      )
+      return hash
     } catch {
       return nil
     }
@@ -81,9 +88,19 @@ enum BundleDropOtaResolver {
       .appendingPathComponent("bundles")
       .appendingPathComponent(hash)
       .appendingPathComponent("main.jsbundle")
-    let manifestURL = bundleURL
-      .deletingLastPathComponent()
-      .appendingPathComponent("bundle-manifest.json")
+    guard let manifest = verifiedManifest(
+      bundleDir: bundleURL.deletingLastPathComponent(), hash: hash,
+      expectedRuntimeVersion: expectedRuntimeVersion, fileManager: fileManager
+    ), let runtimeVersion = manifest["runtimeVersion"] as? String else {
+      return nil
+    }
+    return BundleDropOtaPointer(hash: hash, bundleURL: bundleURL, runtimeVersion: runtimeVersion)
+  }
+
+  static func verifiedManifest(
+    bundleDir: URL, hash: String, expectedRuntimeVersion: String?, fileManager: FileManager = .default
+  ) -> [String: Any]? {
+    let manifestURL = bundleDir.appendingPathComponent("bundle-manifest.json")
     guard fileManager.fileExists(atPath: manifestURL.path),
           let manifestData = try? Data(contentsOf: manifestURL),
           let manifest = try? JSONSerialization.jsonObject(with: manifestData) as? [String: Any],
@@ -91,16 +108,9 @@ enum BundleDropOtaResolver {
           manifest["bundleHash"] as? String == hash,
           let runtimeVersion = manifest["runtimeVersion"] as? String,
           expectedRuntimeVersion == nil || runtimeVersion == expectedRuntimeVersion,
-          verifyBundleDir(
-            bundleDir: bundleURL.deletingLastPathComponent(),
-            manifest: manifest,
-            expectedHash: hash,
-            fileManager: fileManager
-          ),
-          fileManager.fileExists(atPath: bundleURL.path) else {
-      return nil
-    }
-    return BundleDropOtaPointer(hash: hash, bundleURL: bundleURL, runtimeVersion: runtimeVersion)
+          verifyBundleDir(bundleDir: bundleDir, manifest: manifest, expectedHash: hash, fileManager: fileManager),
+          fileManager.fileExists(atPath: bundleDir.appendingPathComponent("main.jsbundle").path) else { return nil }
+    return manifest
   }
 
   static func writePointer(
@@ -325,7 +335,8 @@ enum BundleDropOtaResolver {
     documentsDirectory: URL,
     currentBinaryVersion: String,
     storedBinaryVersion: String?,
-    fileManager: FileManager = .default
+    fileManager: FileManager = .default,
+    verifyCurrent: Bool = true
   ) -> BundleDropOtaResolveResult {
     if let storedBinaryVersion = storedBinaryVersion,
        storedBinaryVersion != currentBinaryVersion {
@@ -346,7 +357,7 @@ enum BundleDropOtaResolver {
       )
     }
 
-    guard let bundleURL = readCurrentPointer(
+    guard verifyCurrent, let bundleURL = readCurrentPointer(
       bundleDropRoot: bundleDropRoot,
       fileManager: fileManager
     ) else {
