@@ -55,7 +55,11 @@ export const BundleDrop = {
   init: initBundleDrop,
   /** Change the active runtime channel used by singleton OTA actions. */
   setChannel,
-  /** Set the channel for later native launches, or suspend startup checks with null. */
+  /**
+   * Set the channel for future native launches. Pass `null` to clear a saved override.
+   * Clearing leaves the current JavaScript session channel unchanged and preserves
+   * any independent suspension from conflicting explicit initialization.
+   */
   setStartupChannelOverride,
   /** Read the currently active runtime channel. */
   getChannelName,
